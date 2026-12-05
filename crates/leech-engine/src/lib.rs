@@ -20,6 +20,7 @@ pub mod transport;
 pub mod wire;
 
 pub use bitfield::Bitfield;
+pub use dht::Dht;
 pub use picker::{ConnId, Order};
 pub use session::{Session, SessionConfig, new_peer_id};
 pub use storage::{FileStorage, MemStorage, Storage, hash_piece};

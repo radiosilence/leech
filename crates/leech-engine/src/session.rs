@@ -170,7 +170,7 @@ async fn incoming(s: &Arc<SessionInner>, tcp: tokio::net::TcpStream, remote: Soc
         return Err(io::Error::other(format!("no torrent {}", theirs.info_hash)));
     };
     Handshake::new(t.hash, s.peer_id, s.dht).write(&mut stream).await?;
-    crate::peer::run(t, stream, theirs, PeerAddr::Ip(remote), false).await
+    crate::peer::run(t, stream, theirs, PeerAddr::Ip(remote), false).await.0
 }
 
 /// Connects to `addr` and exchanges handshakes for `t`.

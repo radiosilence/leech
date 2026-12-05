@@ -192,23 +192,41 @@ impl Picker {
         if full(out) {
             return;
         }
+        // Blocks another connection holds. In the endgame, the most recently
+        // requested first: they sit furthest back in that connection's queue
+        // at the peer, so asking again here is the likeliest to win, and the
+        // cancel that follows still reaches the first request before it is
+        // served. Otherwise only blocks held long enough to look stuck.
         let endgame = self.unstarted == 0;
-        for (&piece, p) in self.partial.iter_mut() {
+        let mut held: Vec<(Instant, u32, u32)> = Vec::new();
+        for (&piece, p) in &self.partial {
             if !peer.get(piece) {
                 continue;
             }
-            for (i, b) in p.blocks.iter_mut().enumerate() {
-                if out.len() - start >= max {
-                    return;
-                }
-                if let Block::Requested { first, second, at } = b
-                    && *first != conn
-                    && second.is_none()
-                    && (endgame || now.duration_since(*at) >= stale_after)
+            for (i, b) in p.blocks.iter().enumerate() {
+                if let Block::Requested {
+                    first,
+                    second: None,
+                    at,
+                } = *b
+                    && first != conn
+                    && (endgame || now.duration_since(at) >= stale_after)
                 {
-                    *second = Some(conn);
-                    out.push(block_ref(&self.info, piece, i as u32));
+                    held.push((at, piece, i as u32));
                 }
+            }
+        }
+        if endgame {
+            held.sort_by(|a, b| b.0.cmp(&a.0));
+        } else {
+            held.sort_by_key(|h| h.0);
+        }
+        for (_, piece, i) in held.into_iter().take(max - (out.len() - start)) {
+            if let Some(p) = self.partial.get_mut(&piece)
+                && let Block::Requested { second, .. } = &mut p.blocks[i as usize]
+            {
+                *second = Some(conn);
+                out.push(block_ref(&self.info, piece, i));
             }
         }
     }
@@ -415,17 +433,29 @@ mod tests {
             out.iter().map(|b| (b.piece, b.offset)).collect::<Vec<_>>(),
             vec![(0, 0), (0, BLOCK), (1, 0)]
         );
+        // The rest of the new blocks, then, with every piece started, the
+        // endgame: connection 1's blocks again.
         let mut out2 = Vec::new();
         p.pick(2, &all, 10, now, SECOND * 60, &mut out2);
-        assert_eq!(out2.len(), 4);
-        assert_eq!(out2.last().unwrap().len, 100);
+        assert_eq!(
+            out2.iter().map(|b| (b.piece, b.offset, b.len)).collect::<Vec<_>>(),
+            vec![
+                (1, BLOCK, BLOCK),
+                (2, 0, BLOCK),
+                (2, BLOCK, BLOCK),
+                (3, 0, 100),
+                (0, 0, BLOCK),
+                (0, BLOCK, BLOCK),
+                (1, 0, BLOCK)
+            ]
+        );
 
-        for b in out.iter().chain(&out2) {
+        let unique: Vec<BlockRef> = out.iter().chain(&out2[..4]).copied().collect();
+        for b in &unique {
             assert!(matches!(p.on_block(1, *b), BlockOutcome::Accepted { .. }));
         }
-        for b in out.iter().chain(&out2) {
-            let complete = p.write_done(b.piece);
-            if complete {
+        for b in &unique {
+            if p.write_done(b.piece) {
                 assert!(p.on_verified(b.piece, true).is_empty());
             }
         }

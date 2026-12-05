@@ -218,7 +218,10 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// nothing is there.
     fn stat(&self, path: &RelPath) -> io::Result<Option<Meta>>;
 
-    fn read_dir(&self, path: &RelPath) -> io::Result<Vec<DirEntry>>;
+    /// The entries of directory `path`. An entry that could not be read
+    /// (a name that is not UTF-8, say) is an error in the list rather than a
+    /// failure of the whole listing.
+    fn read_dir(&self, path: &RelPath) -> io::Result<Vec<io::Result<DirEntry>>>;
 
     fn open_read(&self, path: &RelPath) -> io::Result<Box<dyn ReadAt>>;
 
@@ -254,8 +257,9 @@ pub trait Backend: Send + Sync + fmt::Debug {
 pub struct Walk {
     /// Entries below the root, paths relative to it, sorted by path.
     pub entries: Vec<(RelPath, Meta)>,
-    /// Directories that could not be listed. A listing with errors is
-    /// incomplete, so nothing should be deleted on the strength of it.
+    /// Directories that could not be listed, or entries in them that could
+    /// not be read. A listing with errors is incomplete, so nothing should be
+    /// deleted on the strength of it.
     pub errors: Vec<(RelPath, io::Error)>,
 }
 
@@ -303,10 +307,10 @@ pub fn walk(backend: &dyn Backend, root: &RelPath, threads: usize) -> Walk {
                     match listing {
                         Ok(entries) => {
                             for e in entries {
-                                let path = match dir.join(&e.name) {
-                                    Ok(p) => p,
+                                let (path, e) = match e.and_then(|e| Ok((dir.join(&e.name)?, e))) {
+                                    Ok(found) => found,
                                     Err(err) => {
-                                        g.result.errors.push((dir.clone(), err));
+                                        g.result.errors.push((path_below(root, &dir), err));
                                         continue;
                                     }
                                 };
@@ -419,6 +423,19 @@ mod tests {
         let sub = walk(&b, &RelPath::new("d3").unwrap(), 2);
         let names: Vec<_> = sub.entries.iter().map(|e| e.0.as_str().to_string()).collect();
         assert_eq!(names, ["sub", "sub/f"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_reported_not_fatal() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fine"), b"x").unwrap();
+        std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xff")), b"x").unwrap();
+        let w = walk(&Local::new(dir.path()), &RelPath::root(), 2);
+        assert_eq!(w.entries.len(), 1);
+        assert_eq!(w.entries[0].0.as_str(), "fine");
+        assert_eq!(w.errors.len(), 1);
     }
 
     #[test]

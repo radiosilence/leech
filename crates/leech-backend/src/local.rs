@@ -153,28 +153,28 @@ impl Backend for Local {
         Ok(not_found_is_none(fs::symlink_metadata(self.path(path)))?.map(|m| meta_of(&m)))
     }
 
-    fn read_dir(&self, path: &RelPath) -> io::Result<Vec<DirEntry>> {
+    fn read_dir(&self, path: &RelPath) -> io::Result<Vec<io::Result<DirEntry>>> {
         let mut out = Vec::new();
         for e in fs::read_dir(self.path(path))? {
             let e = e?;
-            let name = e.file_name().into_string().map_err(|n| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} is not UTF-8", Path::new(&n).display()),
-                )
-            });
-            let name = match name {
-                Ok(n) => n,
-                Err(err) => return Err(err),
+            let name = match e.file_name().into_string() {
+                Ok(name) => name,
+                Err(n) => {
+                    out.push(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} is not UTF-8", Path::new(&n).display()),
+                    )));
+                    continue;
+                }
             };
             match e.metadata() {
-                Ok(m) => out.push(DirEntry {
+                Ok(m) => out.push(Ok(DirEntry {
                     name,
                     meta: meta_of(&m),
-                }),
+                })),
                 // Deleted between listing and stat: as if never listed.
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
+                Err(err) => out.push(Err(err)),
             }
         }
         Ok(out)

@@ -1,14 +1,20 @@
 //! One connection to a peer, after the handshake.
+//!
+//! The connection's task reads and handles messages; a writer task owns the
+//! socket's write half. Control messages reach the writer through an
+//! unbounded channel and piece data through a small bounded one, so the
+//! reading side never waits on the socket: two peers uploading to each other
+//! cannot stall with both waiting to write.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::stream::FuturesOrdered;
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -16,7 +22,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use crate::bitfield::Bitfield;
 use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
 use crate::picker::{BlockOutcome, ConnId};
-use crate::torrent::{Cmd, PeerCounters, State, TorrentShared};
+use crate::torrent::{Cmd, Event, PeerCounters, State, TorrentShared};
 use crate::transport::{PeerAddr, PeerStream};
 use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
 
@@ -24,6 +30,9 @@ use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
 const MAX_QUEUED: usize = 2048;
 /// Disk reads in flight for one peer's requests.
 const UPLOADS_IN_FLIGHT: usize = 16;
+/// Piece messages waiting for the socket. Small, so a cancel or a choke
+/// still reaches most requests before their data is sent.
+const DATA_QUEUE: usize = 4;
 /// Largest block we serve. Peers ask for 16 KiB; some ask for more.
 const MAX_BLOCK: u32 = 128 * 1024;
 /// Seconds of data to keep requested: enough to cover a slow round trip
@@ -35,90 +44,124 @@ const INITIAL_QUEUE: usize = 64;
 const STALE_AFTER: Duration = Duration::from_secs(15);
 /// Keepalive interval. Short, so NAT and proxy state on the path survives.
 const KEEPALIVE: Duration = Duration::from_secs(30);
+/// A peer that sends nothing at all for this long, keepalives included, is
+/// gone.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// After the peer rejects a request it was expected to serve, wait this long
+/// before asking it for more, rather than asking again at once.
+const REJECT_PAUSE: Duration = Duration::from_secs(1);
 
-type Upload = Pin<Box<dyn std::future::Future<Output = io::Result<(BlockRef, Bytes)>> + Send>>;
+type Upload = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")
+}
+
+fn protocol(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// The torrent already has as many connections to this peer as it wants.
+pub(crate) fn refused() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "connection not wanted")
+}
 
 struct Conn {
     t: Arc<TorrentShared>,
     id: ConnId,
     counters: Arc<PeerCounters>,
-    out: mpsc::Sender<Message>,
+    ctrl: mpsc::UnboundedSender<Message>,
+    data: mpsc::Sender<Message>,
     fast: bool,
     am_choking: bool,
+    /// `am_choking`, for upload tasks deciding whether to still send.
+    choking: Arc<AtomicBool>,
     am_interested: bool,
     peer_choking: bool,
     got_bitfield: bool,
     outstanding: HashMap<BlockRef, Instant>,
     uploads_queued: VecDeque<BlockRef>,
-    uploads: FuturesOrdered<Upload>,
+    uploads: FuturesUnordered<Upload>,
     peer_ext: ExtHandshake,
     last_progress: Instant,
     last_sent: Instant,
+    last_received: Instant,
+    paused_until: Option<Instant>,
     rate_down: f64,
     rate_up: f64,
     tick_down: u64,
-    tick_up: u64,
+    up_total: u64,
     scratch: Vec<BlockRef>,
 }
 
 /// Runs a connection until it closes. The handshake has been exchanged.
+/// Returns how it ended and the payload bytes it moved either way.
 pub(crate) async fn run(
     t: Arc<TorrentShared>,
     stream: PeerStream,
     theirs: Handshake,
     addr: PeerAddr,
     outgoing: bool,
-) -> io::Result<()> {
+) -> (io::Result<()>, u64) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let Some((id, counters)) = t.register(addr.clone(), &theirs, outgoing, cmd_tx) else {
-        return Ok(());
+        return (Err(refused()), 0);
     };
     let (rd, wr) = tokio::io::split(stream);
     let mut reader = FramedRead::with_capacity(rd, Codec, 256 * 1024);
-    let (out_tx, out_rx) = mpsc::channel::<Message>(256);
-    let writer = tokio::spawn(write_loop(FramedWrite::new(wr, Codec), out_rx));
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE);
+    let mut writer = tokio::spawn(write_loop(FramedWrite::new(wr, Codec), ctrl_rx, data_rx));
 
     let now = Instant::now();
     let mut c = Conn {
         t: t.clone(),
         id,
         counters,
-        out: out_tx,
+        ctrl: ctrl_tx,
+        data: data_tx,
         fast: theirs.supports_fast(),
         am_choking: true,
+        choking: Arc::new(AtomicBool::new(true)),
         am_interested: false,
         peer_choking: true,
         got_bitfield: false,
         outstanding: HashMap::new(),
         uploads_queued: VecDeque::new(),
-        uploads: FuturesOrdered::new(),
+        uploads: FuturesUnordered::new(),
         peer_ext: ExtHandshake::default(),
         last_progress: now,
         last_sent: now,
+        last_received: now,
+        paused_until: None,
         rate_down: 0.0,
         rate_up: 0.0,
         tick_down: 0,
-        tick_up: 0,
+        up_total: 0,
         scratch: Vec::new(),
     };
 
     let result = async {
-        c.greet(theirs.supports_extensions()).await?;
+        c.greet(theirs.supports_extensions())?;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = t.cancel.cancelled() => return Ok(()),
+                w = &mut writer => return w.unwrap_or_else(|e| Err(io::Error::other(e))),
                 frame = reader.next() => match frame {
-                    Some(msg) => c.on_message(msg?).await?,
+                    Some(msg) => {
+                        c.last_received = Instant::now();
+                        c.on_message(msg?).await?
+                    }
                     None => return Ok(()),
                 },
-                Some(cmd) = cmd_rx.recv() => c.on_cmd(cmd).await?,
-                Some(done) = c.uploads.next(), if !c.uploads.is_empty() => c.on_upload(done?).await?,
-                _ = tick.tick() => c.on_tick().await?,
+                Some(cmd) = cmd_rx.recv() => c.on_cmd(cmd)?,
+                Some(done) = c.uploads.next(), if !c.uploads.is_empty() => done?,
+                _ = tick.tick() => c.on_tick()?,
             }
             c.start_uploads();
-            c.fill_requests().await?;
+            c.fill_requests()?;
         }
     }
     .await;
@@ -126,38 +169,46 @@ pub(crate) async fn run(
     writer.abort();
     let error = result.as_ref().err().map(|e: &io::Error| e.to_string());
     t.unregister(id, c.outstanding.keys().copied().collect::<Vec<_>>(), error);
-    result
+    let moved = c.counters.downloaded.load(Ordering::Relaxed) + c.counters.uploaded.load(Ordering::Relaxed);
+    (result, moved)
 }
 
 async fn write_loop(
     mut sink: FramedWrite<tokio::io::WriteHalf<PeerStream>, Codec>,
-    mut rx: mpsc::Receiver<Message>,
+    mut ctrl: mpsc::UnboundedReceiver<Message>,
+    mut data: mpsc::Receiver<Message>,
 ) -> io::Result<()> {
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            m = ctrl.recv() => match m {
+                Some(m) => m,
+                None => return Ok(()),
+            },
+            Some(m) = data.recv() => m,
+        };
         sink.feed(msg).await?;
-        // Batch whatever else is queued into the same flush.
-        while let Ok(m) = rx.try_recv() {
-            sink.feed(m).await?;
+        // Batch whatever else is queued into the same flush, control first.
+        loop {
+            if let Ok(m) = ctrl.try_recv() {
+                sink.feed(m).await?;
+            } else if let Ok(m) = data.try_recv() {
+                sink.feed(m).await?;
+            } else {
+                break;
+            }
         }
         sink.flush().await?;
     }
-    Ok(())
-}
-
-fn protocol(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
 impl Conn {
-    async fn send(&mut self, m: Message) -> io::Result<()> {
+    fn send(&mut self, m: Message) -> io::Result<()> {
         self.last_sent = Instant::now();
-        self.out
-            .send(m)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection closed"))
+        self.ctrl.send(m).map_err(|_| closed())
     }
 
-    async fn greet(&mut self, extensions: bool) -> io::Result<()> {
+    fn greet(&mut self, extensions: bool) -> io::Result<()> {
         let have = self.t.state.lock().unwrap().picker.have().clone();
         let msg = if self.fast && have.is_full() {
             Message::HaveAll
@@ -166,7 +217,7 @@ impl Conn {
         } else {
             Message::Bitfield(Bytes::copy_from_slice(have.as_bytes()))
         };
-        self.send(msg).await?;
+        self.send(msg)?;
         if extensions {
             let hs = ExtHandshake {
                 ut_metadata: Some(UT_METADATA),
@@ -178,24 +229,29 @@ impl Conn {
             self.send(Message::Extended {
                 id: 0,
                 payload: hs.encode(),
-            })
-            .await?;
+            })?;
         }
         // A private torrent's peers are known by the info hash (or a pinned
         // certificate), so they are served from the start.
         if self.t.upload && self.t.info.private {
-            self.set_choke(false).await?;
+            self.set_choke(false)?;
         }
         Ok(())
     }
 
-    async fn set_choke(&mut self, choke: bool) -> io::Result<()> {
+    fn set_choke(&mut self, choke: bool) -> io::Result<()> {
         if self.am_choking == choke {
             return Ok(());
         }
         self.am_choking = choke;
+        self.choking.store(choke, Ordering::Relaxed);
         if choke {
-            self.uploads_queued.clear();
+            // Requests not yet started are dropped; a fast peer is told so.
+            for b in std::mem::take(&mut self.uploads_queued) {
+                if self.fast {
+                    self.send(Message::Reject(b))?;
+                }
+            }
         }
         {
             let mut s = self.t.state.lock().unwrap();
@@ -206,7 +262,7 @@ impl Conn {
                 }
             }
         }
-        self.send(if choke { Message::Choke } else { Message::Unchoke }).await
+        self.send(if choke { Message::Choke } else { Message::Unchoke })
     }
 
     fn release_all(&mut self) {
@@ -221,7 +277,7 @@ impl Conn {
     }
 
     /// Updates interest after learning what the peer has.
-    async fn update_interest(&mut self) -> io::Result<()> {
+    fn update_interest(&mut self) -> io::Result<()> {
         let wants = {
             let s = self.t.state.lock().unwrap();
             s.peers
@@ -235,8 +291,7 @@ impl Conn {
                 Message::Interested
             } else {
                 Message::NotInterested
-            })
-            .await?;
+            })?;
         }
         Ok(())
     }
@@ -275,7 +330,7 @@ impl Conn {
                     interested && unchoked < 8 && self.t.upload
                 };
                 if unchoke_now {
-                    self.set_choke(false).await?;
+                    self.set_choke(false)?;
                 }
             }
             Message::Have(p) => {
@@ -291,22 +346,22 @@ impl Conn {
                 }
                 self.got_bitfield = true;
                 if !self.am_interested {
-                    self.update_interest().await?;
+                    self.update_interest()?;
                 }
             }
             Message::Bitfield(b) => {
                 let bits = Bitfield::from_bytes(&b, n).ok_or_else(|| protocol("bitfield of the wrong length"))?;
                 self.set_peer_bits(bits)?;
-                self.update_interest().await?;
+                self.update_interest()?;
             }
             Message::HaveAll => {
                 self.set_peer_bits(Bitfield::full(n))?;
-                self.update_interest().await?;
+                self.update_interest()?;
             }
             Message::HaveNone => {
                 self.set_peer_bits(Bitfield::new(n))?;
             }
-            Message::Request(b) => self.on_request(b).await?,
+            Message::Request(b) => self.on_request(b)?,
             Message::Cancel(b) => self.uploads_queued.retain(|q| *q != b),
             Message::Reject(b) => {
                 if self.outstanding.remove(&b).is_some() {
@@ -314,15 +369,18 @@ impl Conn {
                     self.counters
                         .outstanding
                         .store(self.outstanding.len() as u64, Ordering::Relaxed);
+                    if !self.peer_choking {
+                        self.paused_until = Some(Instant::now() + REJECT_PAUSE);
+                    }
                 }
             }
             Message::Piece { piece, offset, data } => self.on_piece(piece, offset, data).await?,
-            Message::Extended { id, payload } => self.on_extended(id, payload).await?,
+            Message::Extended { id, payload } => self.on_extended(id, payload)?,
         }
         Ok(())
     }
 
-    async fn on_request(&mut self, b: BlockRef) -> io::Result<()> {
+    fn on_request(&mut self, b: BlockRef) -> io::Result<()> {
         let valid = b.piece < self.t.info.num_pieces()
             && b.len > 0
             && b.len <= MAX_BLOCK
@@ -333,7 +391,7 @@ impl Conn {
         let have = self.t.state.lock().unwrap().picker.have().get(b.piece);
         if self.am_choking || !have || !self.t.upload || self.uploads_queued.len() >= MAX_QUEUED {
             if self.fast {
-                self.send(Message::Reject(b)).await?;
+                self.send(Message::Reject(b))?;
             }
             return Ok(());
         }
@@ -347,41 +405,49 @@ impl Conn {
                 return;
             };
             let t = self.t.clone();
-            self.uploads.push_back(Box::pin(async move {
-                let _permit = t
-                    .disk
-                    .clone()
-                    .acquire_owned()
+            let ctrl = self.ctrl.clone();
+            let data = self.data.clone();
+            let choking = self.choking.clone();
+            let counters = self.counters.clone();
+            let fast = self.fast;
+            self.uploads.push(Box::pin(async move {
+                let read = {
+                    let _permit = t.disk.clone().acquire_owned().await.map_err(|_| closed())?;
+                    let storage = t.storage.clone();
+                    let at = b.piece as u64 * t.info.piece_length + b.offset as u64;
+                    tokio::task::spawn_blocking(move || {
+                        let mut buf = vec![0u8; b.len as usize];
+                        storage.read(at, &mut buf).map(|_| Bytes::from(buf))
+                    })
                     .await
-                    .map_err(|_| io::Error::other("torrent stopped"))?;
-                let storage = t.storage.clone();
-                let offset = b.piece as u64 * t.info.piece_length + b.offset as u64;
-                let data = tokio::task::spawn_blocking(move || {
-                    let mut buf = vec![0u8; b.len as usize];
-                    storage.read(offset, &mut buf).map(|_| Bytes::from(buf))
+                    .map_err(io::Error::other)?
+                };
+                let block = match read {
+                    Ok(block) => block,
+                    Err(e) => {
+                        t.emit(Event::StorageError(format!("reading piece {}: {e}", b.piece)));
+                        if fast {
+                            let _ = ctrl.send(Message::Reject(b));
+                        }
+                        return Ok(());
+                    }
+                };
+                if choking.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let len = block.len() as u64;
+                data.send(Message::Piece {
+                    piece: b.piece,
+                    offset: b.offset,
+                    data: block,
                 })
                 .await
-                .map_err(io::Error::other)??;
-                Ok((b, data))
+                .map_err(|_| closed())?;
+                counters.uploaded.fetch_add(len, Ordering::Relaxed);
+                t.uploaded.fetch_add(len, Ordering::Relaxed);
+                Ok(())
             }));
         }
-    }
-
-    async fn on_upload(&mut self, (b, data): (BlockRef, Bytes)) -> io::Result<()> {
-        if self.am_choking {
-            return Ok(());
-        }
-        let len = data.len() as u64;
-        self.send(Message::Piece {
-            piece: b.piece,
-            offset: b.offset,
-            data,
-        })
-        .await?;
-        self.tick_up += len;
-        self.counters.uploaded.fetch_add(len, Ordering::Relaxed);
-        self.t.uploaded.fetch_add(len, Ordering::Relaxed);
-        Ok(())
     }
 
     async fn on_piece(&mut self, piece: u32, offset: u32, data: Bytes) -> io::Result<()> {
@@ -408,20 +474,13 @@ impl Conn {
                 {
                     let _ = p.tx.send(Cmd::Cancel(b));
                 }
-                let permit = self
-                    .t
-                    .disk
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| io::Error::other("torrent stopped"))?;
+                // Waiting here for a disk slot holds back reading from this
+                // peer, which is the backpressure a slow disk needs.
+                let permit = self.t.disk.clone().acquire_owned().await.map_err(|_| closed())?;
                 let t = self.t.clone();
-                tokio::spawn(async move {
-                    let storage = t.storage.clone();
+                tokio::task::spawn_blocking(move || {
                     let at = b.piece as u64 * t.info.piece_length + b.offset as u64;
-                    let r = tokio::task::spawn_blocking(move || storage.write(at, &data))
-                        .await
-                        .unwrap_or_else(|e| Err(io::Error::other(e)));
+                    let r = t.storage.write(at, &data);
                     drop(permit);
                     t.block_written(b, r);
                 });
@@ -433,7 +492,7 @@ impl Conn {
         Ok(())
     }
 
-    async fn on_extended(&mut self, id: u8, payload: Bytes) -> io::Result<()> {
+    fn on_extended(&mut self, id: u8, payload: Bytes) -> io::Result<()> {
         if id == 0 {
             if let Some(hs) = ExtHandshake::parse(&payload) {
                 if let Some(client) = &hs.client {
@@ -467,37 +526,40 @@ impl Conn {
             self.send(Message::Extended {
                 id: their_id,
                 payload: reply.encode(),
-            })
-            .await?;
+            })?;
         }
         Ok(())
     }
 
-    async fn on_cmd(&mut self, cmd: Cmd) -> io::Result<()> {
+    fn on_cmd(&mut self, cmd: Cmd) -> io::Result<()> {
         match cmd {
-            Cmd::Have(p) => self.send(Message::Have(p)).await?,
+            Cmd::Have(p) => self.send(Message::Have(p))?,
             Cmd::Cancel(b) => {
                 if self.outstanding.remove(&b).is_some() {
-                    self.send(Message::Cancel(b)).await?;
+                    self.counters
+                        .outstanding
+                        .store(self.outstanding.len() as u64, Ordering::Relaxed);
+                    self.send(Message::Cancel(b))?;
                 }
             }
-            Cmd::Choke(choke) => self.set_choke(choke).await?,
+            Cmd::Choke(choke) => self.set_choke(choke)?,
             Cmd::NotInterested => {
                 if self.am_interested {
                     self.am_interested = false;
-                    self.send(Message::NotInterested).await?;
+                    self.send(Message::NotInterested)?;
                 }
             }
         }
         Ok(())
     }
 
-    async fn on_tick(&mut self) -> io::Result<()> {
+    fn on_tick(&mut self) -> io::Result<()> {
         let now = Instant::now();
+        let up_total = self.counters.uploaded.load(Ordering::Relaxed);
         self.rate_down += (self.tick_down as f64 - self.rate_down) * 0.3;
-        self.rate_up += (self.tick_up as f64 - self.rate_up) * 0.3;
+        self.rate_up += ((up_total - self.up_total) as f64 - self.rate_up) * 0.3;
         self.tick_down = 0;
-        self.tick_up = 0;
+        self.up_total = up_total;
         self.counters.rate_down.store(self.rate_down as u64, Ordering::Relaxed);
         self.counters.rate_up.store(self.rate_up as u64, Ordering::Relaxed);
 
@@ -513,8 +575,14 @@ impl Conn {
                 ),
             ));
         }
+        if now.duration_since(self.last_received) > IDLE_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("peer silent for {}s", IDLE_TIMEOUT.as_secs()),
+            ));
+        }
         if now.duration_since(self.last_sent) >= KEEPALIVE {
-            self.send(Message::KeepAlive).await?;
+            self.send(Message::KeepAlive)?;
         }
         Ok(())
     }
@@ -525,15 +593,19 @@ impl Conn {
         by_rate.max(INITIAL_QUEUE.min(peer_max)).max(MIN_QUEUE).min(peer_max)
     }
 
-    async fn fill_requests(&mut self) -> io::Result<()> {
+    fn fill_requests(&mut self) -> io::Result<()> {
         if self.peer_choking || !self.am_interested {
             return Ok(());
         }
+        let now = Instant::now();
+        if self.paused_until.is_some_and(|u| now < u) {
+            return Ok(());
+        }
+        self.paused_until = None;
         let want = self.queue_target().saturating_sub(self.outstanding.len());
         if want < 8 && !self.outstanding.is_empty() {
             return Ok(());
         }
-        let now = Instant::now();
         let mut picked = std::mem::take(&mut self.scratch);
         picked.clear();
         {
@@ -547,14 +619,14 @@ impl Conn {
         }
         for &b in &picked {
             self.outstanding.insert(b, now);
-            self.send(Message::Request(b)).await?;
+            self.send(Message::Request(b))?;
         }
         self.counters
             .outstanding
             .store(self.outstanding.len() as u64, Ordering::Relaxed);
         if picked.is_empty() && self.outstanding.is_empty() && self.t.is_complete() && self.am_interested {
             self.am_interested = false;
-            self.send(Message::NotInterested).await?;
+            self.send(Message::NotInterested)?;
         }
         self.scratch = picked;
         Ok(())

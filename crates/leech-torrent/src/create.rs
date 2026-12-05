@@ -111,7 +111,7 @@ pub fn layout(files: &[SourceFile], piece_length: u64, align_at: u64) -> (Vec<Fi
     let mut prev_aligned = false;
     for (i, f) in files.iter().enumerate() {
         let aligned = f.length >= align_at && f.length > 0;
-        let misaligned = offset % piece_length != 0;
+        let misaligned = !offset.is_multiple_of(piece_length);
         if f.length > 0 && misaligned && (aligned || prev_aligned) {
             let pad = piece_length - offset % piece_length;
             out.push(FileEntry {

@@ -166,6 +166,18 @@ pub(crate) struct State {
     failures: HashMap<u32, u32>,
 }
 
+impl State {
+    fn addr_failed(&mut self, addr: &PeerAddr) {
+        let Some(st) = self.addrs.get_mut(addr) else { return };
+        st.active = st.active.saturating_sub(1);
+        st.failures += 1;
+        st.next_attempt = Instant::now() + backoff(st.failures);
+        if !st.pinned && st.failures >= MAX_ADDR_FAILURES {
+            self.addrs.remove(addr);
+        }
+    }
+}
+
 pub(crate) struct TorrentShared {
     pub session: Arc<SessionInner>,
     pub info: Arc<Info>,
@@ -198,6 +210,9 @@ const DISK_OPS: usize = 64;
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 /// Failures before an address that was found (rather than given) is dropped.
 const MAX_ADDR_FAILURES: u32 = 4;
+/// A connection that lasts this long, or moves any data, resets its
+/// address's failure count.
+const HEALTHY: Duration = Duration::from_secs(10);
 
 fn backoff(failures: u32) -> Duration {
     Duration::from_millis(500 * (1u64 << failures.min(6))).min(Duration::from_secs(30))
@@ -265,6 +280,12 @@ impl Torrent {
     /// long as the torrent runs.
     pub fn add_peers(&self, addrs: impl IntoIterator<Item = PeerAddr>) {
         self.0.add_addrs(addrs, true);
+    }
+
+    /// Adds addresses found by the DHT or another peer. One that keeps
+    /// failing is forgotten.
+    pub fn add_discovered(&self, addrs: impl IntoIterator<Item = PeerAddr>) {
+        self.0.add_addrs(addrs, false);
     }
 
     pub fn is_complete(&self) -> bool {
@@ -496,17 +517,8 @@ impl TorrentShared {
     fn dial_done(&self, addr: &PeerAddr, ok: bool, error: Option<String>) {
         let mut s = self.state.lock().unwrap();
         s.dialing = s.dialing.saturating_sub(1);
-        if let Some(st) = s.addrs.get_mut(addr) {
-            if !ok {
-                st.active = st.active.saturating_sub(1);
-                st.failures += 1;
-                st.next_attempt = Instant::now() + backoff(st.failures);
-                if !st.pinned && st.failures >= MAX_ADDR_FAILURES {
-                    s.addrs.remove(addr);
-                }
-            } else {
-                st.failures = 0;
-            }
+        if !ok {
+            s.addr_failed(addr);
         }
         drop(s);
         if let Some(e) = error {
@@ -518,11 +530,18 @@ impl TorrentShared {
         }
     }
 
-    /// An outgoing connection that had been established ended.
-    fn dial_closed(&self, addr: &PeerAddr) {
+    /// An outgoing connection that had been established ended after `lived`,
+    /// having moved `moved` payload bytes. One that was refused, or ended
+    /// quickly without moving anything, counts as a failure, so a peer that
+    /// keeps closing on us is retried with backoff; one cut off mid-transfer
+    /// is reopened at once.
+    fn dial_closed(&self, addr: &PeerAddr, lived: Duration, moved: u64, refused: bool) {
         let mut s = self.state.lock().unwrap();
-        if let Some(st) = s.addrs.get_mut(addr) {
+        if refused || (moved == 0 && lived < HEALTHY) {
+            s.addr_failed(addr);
+        } else if let Some(st) = s.addrs.get_mut(addr) {
             st.active = st.active.saturating_sub(1);
+            st.failures = 0;
             st.next_attempt = Instant::now() + RECONNECT_DELAY;
         }
         drop(s);
@@ -563,11 +582,12 @@ async fn dialer(t: Arc<TorrentShared>) {
             let t = t.clone();
             tokio::spawn(async move {
                 match crate::session::dial(&t, &addr).await {
-                    Ok(stream_and_handshake) => {
+                    Ok((stream, theirs)) => {
                         t.dial_done(&addr, true, None);
-                        let (stream, theirs) = stream_and_handshake;
-                        let _ = crate::peer::run(t.clone(), stream, theirs, addr.clone(), true).await;
-                        t.dial_closed(&addr);
+                        let since = Instant::now();
+                        let (r, moved) = crate::peer::run(t.clone(), stream, theirs, addr.clone(), true).await;
+                        let refused = matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists);
+                        t.dial_closed(&addr, since.elapsed(), moved, refused);
                     }
                     Err(e) => t.dial_done(&addr, false, Some(e.to_string())),
                 }
