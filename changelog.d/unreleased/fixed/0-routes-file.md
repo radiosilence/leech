@@ -1,0 +1,1 @@
+- **Remembered hosts survive concurrent runs.** The list of hosts reached through SSH is written to a temporary file and renamed into place.

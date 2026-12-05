@@ -1,0 +1,1 @@
+- **Low rate limits no longer stall connections.** Queued uploads wait for the limit one block at a time instead of stacking up debt that later blocks queued behind for tens of seconds, a connection held back by the limit keeps answering keepalives, cancels and stops, and a block whose peer was choked during the wait is not sent.

@@ -1,0 +1,1 @@
+- **`--limit` reads bytes and bits by case.** `2MBps` and `2MB` are bytes a second and `10Mb` and `10mbps` are bits, as network speeds are written; previously `2MBps` was read as bits and `10Mb` as bytes.

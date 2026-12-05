@@ -35,7 +35,12 @@ fn write(hosts: &[(String, u64)]) {
     if let Some(dir) = f.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(f, text);
+    // Written beside it and renamed over it, so another run never reads a
+    // half-written list.
+    let tmp = f.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &f).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 pub fn tunnelled_lately(host: &str) -> bool {

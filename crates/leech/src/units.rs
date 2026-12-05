@@ -48,15 +48,24 @@ pub fn duration(secs: u64) -> String {
     }
 }
 
-/// A rate in bytes a second from `2M`, `500k`, `1.5G` (bytes, decimal) or
-/// `20mbit`, `800kbit` (bits).
+/// A rate in bytes a second from `2M`, `500k`, `1.5GB`, `2MBps` (bytes,
+/// decimal) or `20mbit`, `20Mb`, `800kbps` (bits). As in network speeds, a
+/// capital `B` is bytes and a small `b` bits; a bare number is bytes.
 pub fn parse_rate(s: &str) -> Result<u64, String> {
-    let t = s.trim().to_ascii_lowercase();
-    let t = t.strip_suffix("/s").unwrap_or(&t);
-    let (num, bits) = match t.strip_suffix("bit").or_else(|| t.strip_suffix("bps")) {
-        Some(n) => (n, true),
-        None => (t.strip_suffix('b').unwrap_or(t), false),
+    let t = s.trim();
+    let t = t.strip_suffix("/s").unwrap_or(t);
+    let lower = t.to_ascii_lowercase();
+    let (num, bits) = if lower.ends_with("bit") || lower.ends_with("bits") {
+        (&t[..lower.rfind("bit").unwrap_or(0)], true)
+    } else if let Some(n) = t.strip_suffix("Bps").or_else(|| t.strip_suffix('B')) {
+        (n, false)
+    } else if let Some(n) = t.strip_suffix("bps").or_else(|| t.strip_suffix('b')) {
+        (n, true)
+    } else {
+        (t, false)
     };
+    let num = num.to_ascii_lowercase();
+    let num = num.as_str();
     let split = num
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(num.len());
@@ -91,6 +100,11 @@ mod tests {
         assert_eq!(parse_rate("800Kbps"), Ok(100_000));
         assert_eq!(parse_rate("1000"), Ok(1000));
         assert_eq!(parse_rate("2MB/s"), Ok(2_000_000));
+        assert_eq!(parse_rate("2MBps"), Ok(2_000_000));
+        assert_eq!(parse_rate("10Mb"), Ok(1_250_000));
+        assert_eq!(parse_rate("10mbps"), Ok(1_250_000));
+        assert_eq!(parse_rate("10Mbit/s"), Ok(1_250_000));
+        assert_eq!(parse_rate("100kbits"), Ok(12_500));
         assert!(parse_rate("fast").is_err());
         assert!(parse_rate("2x").is_err());
     }

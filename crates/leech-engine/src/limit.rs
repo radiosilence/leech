@@ -3,10 +3,11 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// A token bucket that may go into debt: each transfer of `n` bytes takes
-/// `n` tokens and, when that leaves the bucket short, waits until the rate
-/// has paid the shortfall back. Concurrent callers queue up behind each
-/// other's debt, so the total stays at the rate.
+/// A token bucket. Blocks read off a connection are counted as they
+/// arrive ([`RateLimit::reserve`]), which may leave the bucket in debt for
+/// the reader to wait out; blocks to send wait until the bucket holds them
+/// ([`RateLimit::take`]), so queued uploads never stack up debt that every
+/// later transfer would have to wait behind.
 #[derive(Debug)]
 pub struct RateLimit {
     rate: f64,
@@ -31,23 +32,48 @@ impl RateLimit {
         self.rate as u64
     }
 
-    /// How long to wait before moving `n` bytes.
-    fn take_now(&self, n: u64, now: Instant) -> Duration {
-        let mut s = self.state.lock().unwrap();
+    fn refill(&self, s: &mut (f64, Instant), now: Instant) {
         let (tokens, last) = *s;
-        let tokens =
-            (tokens + now.saturating_duration_since(last).as_secs_f64() * self.rate).min(self.burst) - n as f64;
-        *s = (tokens, now);
-        if tokens >= 0.0 {
+        *s = (
+            (tokens + now.saturating_duration_since(last).as_secs_f64() * self.rate).min(self.burst),
+            now,
+        );
+    }
+
+    /// Counts `n` bytes against the limit at once, and says how long to
+    /// wait before moving more.
+    pub fn reserve(&self, n: u64) -> Duration {
+        self.reserve_at(n, Instant::now())
+    }
+
+    fn reserve_at(&self, n: u64, now: Instant) -> Duration {
+        let mut s = self.state.lock().unwrap();
+        self.refill(&mut s, now);
+        s.0 -= n as f64;
+        if s.0 >= 0.0 {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64(-tokens / self.rate)
+            Duration::from_secs_f64(-s.0 / self.rate)
         }
     }
 
+    /// Takes `n` bytes if the bucket holds them, or says how long until it
+    /// might.
+    fn try_take(&self, n: u64, now: Instant) -> Option<Duration> {
+        let mut s = self.state.lock().unwrap();
+        self.refill(&mut s, now);
+        let need = (n as f64).min(self.burst);
+        if s.0 >= need {
+            s.0 -= n as f64;
+            None
+        } else {
+            Some(Duration::from_secs_f64((need - s.0) / self.rate).max(Duration::from_millis(1)))
+        }
+    }
+
+    /// Waits until `n` bytes may be moved, then counts them.
     pub async fn take(&self, n: u64) {
-        let wait = self.take_now(n, Instant::now());
-        if !wait.is_zero() {
+        while let Some(wait) = self.try_take(n, Instant::now()) {
             tokio::time::sleep(wait).await;
         }
     }
@@ -61,15 +87,32 @@ mod tests {
     fn debt_is_paid_at_the_rate() {
         let l = RateLimit::new(1_000_000);
         let t = Instant::now();
-        assert_eq!(l.take_now(100_000, t), Duration::ZERO);
+        assert_eq!(l.reserve_at(100_000, t), Duration::ZERO);
         // A second's worth beyond the burst waits about a second.
-        let w = l.take_now(1_000_000, t);
+        let w = l.reserve_at(1_000_000, t);
         assert!((w.as_secs_f64() - 1.0).abs() < 0.01, "{w:?}");
         // And the next caller waits behind it.
-        let w = l.take_now(500_000, t);
+        let w = l.reserve_at(500_000, t);
         assert!((w.as_secs_f64() - 1.5).abs() < 0.01, "{w:?}");
         // Idle time refills, but only up to the burst.
         let later = t + Duration::from_secs(10);
-        assert_eq!(l.take_now(100_000, later), Duration::ZERO);
+        assert_eq!(l.reserve_at(100_000, later), Duration::ZERO);
+    }
+
+    #[test]
+    fn takers_do_not_stack_debt() {
+        let l = RateLimit::new(20_000);
+        let t = Instant::now();
+        // The burst holds four 16 KiB blocks; the fifth waits for one
+        // block's worth, however many others are also waiting.
+        for _ in 0..4 {
+            assert_eq!(l.try_take(16384, t), None);
+        }
+        for _ in 0..60 {
+            let w = l.try_take(16384, t).unwrap();
+            assert!(w.as_secs_f64() < 1.0, "{w:?}");
+        }
+        let later = t + Duration::from_secs(1);
+        assert_eq!(l.try_take(16384, later), None);
     }
 }

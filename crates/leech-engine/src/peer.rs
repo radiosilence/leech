@@ -84,6 +84,8 @@ struct Conn {
     uploads: FuturesUnordered<Upload>,
     peer_ext: ExtHandshake,
     last_progress: Instant,
+    /// Under a rate limit, when the connection may next be read.
+    read_after: Option<tokio::time::Instant>,
     last_sent: Instant,
     last_received: Instant,
     paused_until: Option<Instant>,
@@ -131,6 +133,7 @@ pub(crate) async fn run(
         uploads: FuturesUnordered::new(),
         peer_ext: ExtHandshake::default(),
         last_progress: now,
+        read_after: None,
         last_sent: now,
         last_received: now,
         paused_until: None,
@@ -146,10 +149,16 @@ pub(crate) async fn run(
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let gate = c.read_after;
             tokio::select! {
                 _ = t.cancel.cancelled() => return Ok(()),
                 w = &mut writer => return w.unwrap_or_else(|e| Err(io::Error::other(e))),
-                frame = reader.next() => match frame {
+                _ = tokio::time::sleep_until(gate.unwrap_or_else(tokio::time::Instant::now)), if gate.is_some() => {
+                    c.read_after = None;
+                    // Time spent held back by the limit is not a stall.
+                    c.last_progress = Instant::now();
+                }
+                frame = reader.next(), if gate.is_none() => match frame {
                     Some(msg) => {
                         c.last_received = Instant::now();
                         c.on_message(msg?).await?
@@ -442,6 +451,11 @@ impl Conn {
                 let len = block.len() as u64;
                 if let Some(l) = &t.limit {
                     l.take(len).await;
+                    // The wait can be long enough for the peer to have been
+                    // choked meanwhile.
+                    if choking.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                 }
                 data.send(Message::Piece {
                     piece: b.piece,
@@ -464,10 +478,14 @@ impl Conn {
             len: data.len() as u32,
         };
         let len = data.len() as u64;
-        // Waiting here stops the connection being read, so TCP slows the
-        // sender down rather than data piling up.
-        if let Some(l) = self.t.limit.clone() {
-            l.take(len).await;
+        // Over the limit, the connection is not read again until the debt
+        // is paid, so TCP slows the sender down rather than data piling up;
+        // everything else the connection does carries on meanwhile.
+        if let Some(l) = &self.t.limit {
+            let wait = l.reserve(len);
+            if !wait.is_zero() {
+                self.read_after = Some(tokio::time::Instant::now() + wait);
+            }
         }
         self.outstanding.remove(&b);
         self.counters

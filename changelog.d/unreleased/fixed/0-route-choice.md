@@ -1,0 +1,1 @@
+- **Direct routes are no longer abandoned for SSH on slow links.** A direct data connection is given three seconds before SSH carries the transfer, instead of SSH being declared the winner as soon as `ssh -W` started; `--connect` and `--proxy` are no longer overridden by a host remembered as needing SSH.

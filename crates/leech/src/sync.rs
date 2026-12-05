@@ -83,6 +83,9 @@ impl Default for Options {
     }
 }
 
+/// How long a direct data connection may take before SSH carries the
+/// transfer instead.
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Before any data has arrived, an attempt is given this long.
 const FIRST_DATA: Duration = Duration::from_secs(30);
 
@@ -709,58 +712,37 @@ impl Copy<'_> {
             Some(url) => RouteSpec::Proxy { url: url.clone() },
             None => RouteSpec::Direct,
         };
+        // A direct route that does not answer within a few seconds is taken
+        // to be blocked. SSH cannot be raced against it fairly: `ssh -W`
+        // counts as connected as soon as it starts, long before the far end
+        // answers. A host that needed SSH is remembered instead, so only the
+        // first transfer to it waits.
         let connector = Connector {
             route: crate::net::route(&spec)?,
             tls: None,
-            timeout: Duration::from_secs(5),
+            timeout: DIRECT_TIMEOUT,
         };
         let peer: PeerAddr = addr.parse()?;
-        let remembered = ssh.is_ssh() && routes::tunnelled_lately(&ssh.host);
-        if remembered {
+        let chosen = self.opts.connect.is_some() || self.opts.proxy.is_some();
+        if ssh.is_ssh() && !chosen && routes::tunnelled_lately(&ssh.host) {
             *tunnel = true;
             return Ok(through_ssh());
         }
-        // Direct normally answers within a round trip; if it has not after a
-        // moment, SSH is tried alongside it and whichever answers first is
-        // used. SSH needs several round trips, so it only wins when direct is
-        // blocked or far slower.
-        let direct = connector.connect(&peer);
-        tokio::pin!(direct);
-        let early = tokio::select! {
-            r = &mut direct => Some(r),
-            _ = tokio::time::sleep(Duration::from_millis(250)) => None,
-        };
-        let result = match early {
-            Some(r) => r,
-            None if ssh.is_ssh() => {
-                let via_ssh = Connector {
-                    route: crate::net::route(&through_ssh().1)?,
-                    tls: None,
-                    timeout: Duration::from_secs(20),
-                };
-                let local: PeerAddr = through_ssh().0.parse()?;
-                let tunnelled = via_ssh.connect(&local);
-                tokio::pin!(tunnelled);
-                tokio::select! {
-                    r = &mut direct => r,
-                    r = &mut tunnelled => match r {
-                        Ok(_) => Err(std::io::Error::other("SSH answered sooner")),
-                        Err(_) => direct.await,
-                    },
-                }
-            }
-            None => direct.await,
-        };
+        let result = connector.connect(&peer).await;
         match result {
             Ok(_) => {
-                routes::forget(&ssh.host);
+                if !chosen {
+                    routes::forget(&ssh.host);
+                }
                 Ok((addr, spec))
             }
             Err(e) if ssh.is_ssh() => {
                 (self.report)(Report::Note {
                     message: format!("cannot reach {addr} directly ({e}); carrying the transfer over SSH"),
                 });
-                routes::remember_tunnel(&ssh.host);
+                if !chosen {
+                    routes::remember_tunnel(&ssh.host);
+                }
                 *tunnel = true;
                 Ok(through_ssh())
             }

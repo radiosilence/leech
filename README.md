@@ -49,11 +49,11 @@ Exit status is 0 when everything was copied, 23 when some files were not (as rsy
 
 ## Networking
 
-The host always listens and the machine running `leech` always connects, so only the host needs a reachable port (`--port` fixes it; any free port otherwise). leech first checks that the port can be reached at the address SSH connects to (`--connect ADDRESS` overrides it). If it cannot (or SSH answers sooner, which only happens when the direct path is blocked), each data connection runs through SSH instead (`ssh -W`), which also happens with `--tunnel`. A host reached through SSH is remembered for a day, so later transfers skip the check. A transfer that gets no data at all within 30 seconds over the direct path switches to SSH on its next attempt.
+The host always listens and the machine running `leech` always connects, so only the host needs a reachable port (`--port` fixes it; any free port otherwise). leech first checks that the port can be reached at the address SSH connects to (`--connect ADDRESS` overrides it). If it cannot within three seconds, each data connection runs through SSH instead (`ssh -W`), which also happens with `--tunnel`. A host reached through SSH is remembered for a day, so later transfers skip the check; `--connect` and `--proxy` always try the route they name. A transfer that gets no data at all within 30 seconds over the direct path switches to SSH on its next attempt.
 
 `--proxy socks5://host:port` or `http://host:port` (or `LEECH_PROXY`) makes the data connections through a proxy. Host names are passed to the proxy unresolved, so a rule-based proxy such as sbr can route by domain.
 
-`--limit RATE` holds the data, both directions together, to a rate: `2M` or `500k` in bytes a second, or `20mbit` in bits, to leave room for others on a shared link. Received data is held back by reading the connections more slowly, so TCP slows the sender rather than data being thrown away. `share` and `get` take it too.
+`--limit RATE` holds the data, both directions together, to a rate: `2M`, `500k` or `2MBps` in bytes a second, or `20mbit` or `20Mb` in bits (a capital `B` is bytes, a small `b` bits), to leave room for others on a shared link. Received data is held back by reading the connections more slowly, so TCP slows the sender rather than data being thrown away. `share` and `get` take it too.
 
 `-e`/`--rsh` (or `LEECH_RSH`) sets the remote shell, with its options: `-e 'ssh -p 2222'`.
 
