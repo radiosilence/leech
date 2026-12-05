@@ -195,6 +195,8 @@ pub struct Link {
     pub tls: bool,
 }
 
+type Connecting<'a> = Pin<Box<dyn Future<Output = io::Result<(PeerStream, Link)>> + Send + 'a>>;
+
 #[derive(Clone)]
 pub struct Connector {
     pub route: Route,
@@ -227,11 +229,7 @@ impl Connector {
 
     /// Connects over `route`, TLS included, so a fallback also covers a path
     /// that lets TCP through but nothing after it.
-    fn via<'a>(
-        &'a self,
-        route: &'a Route,
-        addr: &'a PeerAddr,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<(PeerStream, Link)>> + Send + 'a>> {
+    fn via<'a>(&'a self, route: &'a Route, addr: &'a PeerAddr) -> Connecting<'a> {
         Box::pin(async move {
             if let Route::Fallback { first, patience, then } = route {
                 return match tokio::time::timeout(*patience, self.via(first, addr)).await {
