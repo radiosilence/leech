@@ -117,6 +117,14 @@ impl Picker {
         self.partial.len()
     }
 
+    /// Pieces in progress, with the bytes of each received so far.
+    pub fn received(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.partial.iter().map(|(&piece, p)| {
+            let bytes = (p.received as u64 * BLOCK as u64).min(self.info.piece_size(piece));
+            (piece, bytes)
+        })
+    }
+
     fn blocks_in(&self, piece: u32) -> u32 {
         (self.info.piece_size(piece) as u32).div_ceil(BLOCK)
     }
@@ -478,9 +486,16 @@ mod tests {
         );
 
         let unique: Vec<BlockRef> = out.iter().chain(&out2[..4]).copied().collect();
+        assert_eq!(p.received().filter(|r| r.1 > 0).count(), 0);
         for b in &unique {
             assert!(matches!(p.on_block(1, *b), BlockOutcome::Accepted { .. }));
         }
+        // Received in full, the last piece's short block included, but not
+        // yet verified.
+        assert_eq!(
+            p.received().collect::<Vec<_>>(),
+            vec![(0, 32768), (1, 32768), (2, 32768), (3, 100)]
+        );
         for b in &unique {
             if p.write_done(b.piece) {
                 assert!(p.on_verified(b.piece, true).is_empty());
