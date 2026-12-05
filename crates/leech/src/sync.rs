@@ -88,6 +88,8 @@ impl Default for Options {
 /// How long a direct data connection may take before SSH carries the
 /// transfer instead.
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long each data connection gives the direct path before trying SSH.
+const FALLBACK_PATIENCE: Duration = Duration::from_secs(5);
 /// Before any data has arrived, an attempt is given this long.
 const FIRST_DATA: Duration = Duration::from_secs(30);
 
@@ -294,8 +296,13 @@ async fn open(
             let mut ssh = Ssh::new(&opts.rsh, host, opts.remote_leech.clone());
             ssh.keep = opts.keep_remote;
             let report = report.clone();
-            let note = move |message| report(Report::Note { message });
-            Ok(Endpoint::Remote(ssh.connect(tx, &note).await?))
+            let note: crate::remote::Note = Arc::new(move |message| report(Report::Note { message }));
+            // The host keeps this session going through dropped
+            // connections, until it is told it is over.
+            let session: String = (0..16)
+                .map(|_| char::from_digit(rand::random_range(0..16), 16).unwrap_or('0'))
+                .collect();
+            Ok(Endpoint::Remote(ssh.connect(tx, note, Some(session)).await?))
         }
     }
 }
@@ -329,6 +336,11 @@ impl Liveness {
         s.since = Instant::now();
         s.downloaded = 0;
         s.any = false;
+    }
+
+    /// Starts the stall clock again, keeping what has been seen.
+    fn rearm(&self) {
+        self.state.lock().unwrap().since = Instant::now();
     }
 
     fn saw(&self, downloaded: u64) {
@@ -740,10 +752,23 @@ impl Copy<'_> {
         let result = connector.connect(&peer).await;
         match result {
             Ok(_) => {
-                if !chosen {
-                    routes::forget(&ssh.host);
+                if chosen || !ssh.is_ssh() {
+                    return Ok((addr, spec));
                 }
-                Ok((addr, spec))
+                routes::forget(&ssh.host);
+                // Each connection tries the direct path first and SSH when
+                // that does not get through, so a host that moves behind a
+                // NAT, or loses its open port, is still reached.
+                Ok((
+                    addr,
+                    RouteSpec::Fallback {
+                        first: Box::new(spec),
+                        patience_ms: FALLBACK_PATIENCE.as_millis() as u64,
+                        then: Box::new(RouteSpec::Command {
+                            argv: ssh.tunnel_argv_to(&format!("127.0.0.1:{port}")),
+                        }),
+                    },
+                ))
             }
             Err(e) if ssh.is_ssh() => {
                 (self.report)(Report::Note {
@@ -870,17 +895,25 @@ impl Copy<'_> {
 
         self.phase(Phase::Transferring);
         self.live.reset();
-        let mut summary: Summary = tokio::select! {
-            r = self.d.get(Request::Wait) => r?,
-            // In a pull, nothing waits on the host while the data moves.
-            e = self.s.lost() => return Err(e),
-            (stalled, any) = self.live.stalled(self.opts.stall) => {
-                // Nothing at all came through: the direct path is blocked
-                // somewhere past the port check, so go through SSH next time.
-                if !any && self.remote_ssh().is_some_and(|s| s.is_ssh()) {
-                    *tunnel = true;
+        // As in BitTorrent, a transfer that stops moving is waited out, not
+        // abandoned: connections are reopened as the two ends can reach each
+        // other again, through SSH if the direct path stops working, and a
+        // host session carries on through a dropped SSH connection.
+        let wait = self.d.get::<Summary>(Request::Wait);
+        tokio::pin!(wait);
+        // In a pull, nothing waits on the host while the data moves.
+        let lost = self.s.lost();
+        tokio::pin!(lost);
+        let mut summary: Summary = loop {
+            tokio::select! {
+                r = &mut wait => break r?,
+                e = &mut lost => return Err(e),
+                (stalled, _) = self.live.stalled(self.opts.stall) => {
+                    (self.report)(Report::Warning {
+                        message: format!("{stalled}; waiting for the other end to be reachable again"),
+                    });
+                    self.live.rearm();
                 }
-                return Err(stalled.into());
             }
         };
         summary.failed.extend(skipped);

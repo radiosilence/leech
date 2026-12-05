@@ -1,0 +1,1 @@
+- **`--no-keep` leaves nothing behind however a run ends.** The binary sent for one run deletes itself as soon as it starts, rather than when the run ends cleanly.

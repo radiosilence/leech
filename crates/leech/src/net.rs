@@ -21,6 +21,15 @@ pub fn route(spec: &RouteSpec) -> anyhow::Result<Route> {
         RouteSpec::Direct => Route::Direct,
         RouteSpec::Proxy { url } => Route::Proxy(Proxy::parse(url)?),
         RouteSpec::Command { argv } => Route::Command(argv.clone()),
+        RouteSpec::Fallback {
+            first,
+            patience_ms,
+            then,
+        } => Route::Fallback {
+            first: Box::new(route(first)?),
+            patience: Duration::from_millis(*patience_ms),
+            then: Box::new(route(then)?),
+        },
     })
 }
 

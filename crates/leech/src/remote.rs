@@ -93,16 +93,22 @@ impl Ssh {
     /// A command whose stdio is a connection to `{host}:{port}` as seen
     /// from the host: each peer connection then runs inside SSH.
     pub fn tunnel_argv(&self) -> Vec<String> {
+        self.tunnel_argv_to("{host}:{port}")
+    }
+
+    /// As [`Ssh::tunnel_argv`], to `target` as seen from the host whatever
+    /// peer is dialled.
+    pub fn tunnel_argv_to(&self, target: &str) -> Vec<String> {
         let mut argv = self.rsh.clone();
         argv.extend(
-            ["-o", "ExitOnForwardFailure=yes", "-W", "{host}:{port}", &self.host]
+            ["-o", "ExitOnForwardFailure=yes", "-W", target, &self.host]
                 .iter()
                 .map(|s| s.to_string()),
         );
         argv
     }
 
-    fn script(&self) -> String {
+    fn script(&self, args: &str) -> String {
         let version = env!("CARGO_PKG_VERSION");
         let candidates = match &self.remote_leech {
             Some(path) => shell_words::quote(path).into_owned(),
@@ -120,31 +126,28 @@ impl Ssh {
                 "t=\"$d/.leech-{version}.$$\"; mkdir -p \"$d\" && head -c \"$n\" | $z > \"$t\" && chmod 755 \"$t\" \
                  && mv -f \"$t\" \"$d/leech-{version}\" && {{ for o in \"$d\"/leech-*; do \
                  [ \"$o\" = \"$d/leech-{version}\" ] || rm -f \"$o\"; done; \
-                 exec \"$d/leech-{version}\" serve --stdio; }}; rm -f \"$t\"; echo LEECH-FAILED"
+                 exec \"$d/leech-{version}\" serve --stdio{args}; }}; rm -f \"$t\"; echo LEECH-FAILED"
             )
         } else {
-            "t=$(mktemp \"${TMPDIR:-/tmp}/leech.XXXXXX\") && head -c \"$n\" | $z > \"$t\" && chmod 755 \"$t\" \
-             && \"$t\" serve --protocol >/dev/null 2>&1 && {{ \"$t\" serve --stdio --unlink; rm -f \"$t\"; exit; }}; \
-             rm -f \"$t\"; echo LEECH-FAILED"
-                .replace("{{", "{")
-                .replace("}}", "}")
+            format!(
+                "t=$(mktemp \"${{TMPDIR:-/tmp}}/leech.XXXXXX\") && head -c \"$n\" | $z > \"$t\" && chmod 755 \"$t\" \
+                 && \"$t\" serve --protocol >/dev/null 2>&1 && {{ \"$t\" serve --stdio --unlink{args}; rm -f \"$t\"; exit; }}; \
+                 rm -f \"$t\"; echo LEECH-FAILED"
+            )
         };
         format!(
             "d=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/leech/bin\"; \
              for c in {candidates}; do \
              if command -v \"$c\" >/dev/null 2>&1 && [ \"$(\"$c\" serve --protocol 2>/dev/null)\" = {PROTOCOL} ]; \
-             then exec \"$c\" serve --stdio; fi; done; \
+             then exec \"$c\" serve --stdio{args}; fi; done; \
              if command -v gzip >/dev/null 2>&1; then g=gzip z=\"gzip -dc\"; else g=plain z=cat; fi; \
              echo \"LEECH-MISSING $(uname -s) $(uname -m) $g\"; read n; {install}\n"
         )
     }
 
-    /// Starts `leech serve` on the host. `note` hears what is going on.
-    pub async fn connect(
-        &self,
-        events: mpsc::UnboundedSender<Event>,
-        note: &(dyn Fn(String) + Sync),
-    ) -> anyhow::Result<Remote> {
+    /// Starts `leech serve --stdio` with `args` on the host, installing
+    /// leech there first if need be. `note` hears what is going on.
+    async fn open(&self, args: &str, note: &(dyn Fn(String) + Sync)) -> anyhow::Result<Conn> {
         let mut cmd = if self.is_ssh() {
             self.command(&[
                 "-T",
@@ -195,7 +198,7 @@ impl Ssh {
             msg
         };
 
-        stdin.write_all(self.script().as_bytes()).await.ok();
+        stdin.write_all(self.script(args).as_bytes()).await.ok();
         stdin.flush().await.ok();
         let mut line = String::new();
         let hello = loop {
@@ -212,6 +215,9 @@ impl Ssh {
                 });
             }
             let l = line.trim_end();
+            if l.starts_with("LEECH-NOSESSION") {
+                return Err(Gone(format!("the session on {} has ended", self.host)).into());
+            }
             if let Some(rest) = l.strip_prefix(HELLO) {
                 break rest.split_whitespace().map(str::to_string).collect::<Vec<_>>();
             }
@@ -265,51 +271,49 @@ impl Ssh {
             );
         }
 
+        Ok(Conn {
+            stdin,
+            stdout,
+            child,
+            stderr,
+        })
+    }
+
+    /// Starts `leech serve` on the host. With a `session` id, the host keeps
+    /// the session going if the connection drops, and this end reconnects
+    /// to it, for as long as it takes, sending again whatever was waiting
+    /// for an answer; without, a dropped connection ends it.
+    pub async fn connect(
+        &self,
+        events: mpsc::UnboundedSender<Event>,
+        note: Note,
+        session: Option<String>,
+    ) -> anyhow::Result<Remote> {
+        let args = session.as_ref().map_or(String::new(), |id| format!(" --session {id}"));
+        let conn = self.open(&args, &*note).await?;
         let inner = Arc::new(Shared {
             host: self.host.clone(),
             pending: Mutex::new(Pending::default()),
             closed: CancellationToken::new(),
+            closing: CancellationToken::new(),
         });
-        {
-            let (inner, stderr) = (inner.clone(), stderr.clone());
-            tokio::spawn(async move {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match stdout.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                    let Ok(msg) = serde_json::from_str::<ServerMsg>(&line) else {
-                        continue;
-                    };
-                    if let Some(e) = msg.event {
-                        let _ = events.send(e);
-                    }
-                    if let Some(id) = msg.id {
-                        let tx = inner.pending.lock().unwrap().calls.remove(&id);
-                        if let Some(tx) = tx {
-                            let _ = tx.send(match msg.err {
-                                Some(e) => Err(e),
-                                None => Ok(msg.ok.unwrap_or(Value::Null)),
-                            });
-                        }
-                    }
-                }
-                // Give stderr a moment to say why.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let why = stderr.lock().unwrap().back().cloned();
-                let mut p = inner.pending.lock().unwrap();
-                p.closed = Some(why.unwrap_or_else(|| "the connection closed".into()));
-                p.calls.clear();
-                inner.closed.cancel();
-            });
-        }
-        let stdin = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
+        let writer = Arc::new(tokio::sync::Mutex::new(Some(conn.stdin)));
+        let child = Arc::new(Mutex::new(Some(conn.child)));
+        tokio::spawn(supervise(Supervisor {
+            ssh: self.clone(),
+            session: session.clone(),
+            inner: inner.clone(),
+            writer: writer.clone(),
+            child: child.clone(),
+            events,
+            note,
+            stdout: conn.stdout,
+            stderr: conn.stderr,
+        }));
         {
             // A blank line now and then tells the host this end is still
             // there: `leech serve` gives up on a silent control channel.
-            let (stdin, closed) = (stdin.clone(), inner.closed.clone());
+            let (writer, closed) = (writer.clone(), inner.closed.clone());
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(crate::proto::HEARTBEAT);
                 loop {
@@ -317,20 +321,137 @@ impl Ssh {
                         _ = closed.cancelled() => break,
                         _ = tick.tick() => {}
                     }
-                    let mut guard = stdin.lock().await;
-                    let Some(s) = guard.as_mut() else { break };
-                    if s.write_all(b"\n").await.is_err() || s.flush().await.is_err() {
-                        break;
+                    let mut guard = writer.lock().await;
+                    if let Some(s) = guard.as_mut()
+                        && (s.write_all(b"\n").await.is_err() || s.flush().await.is_err())
+                    {
+                        guard.take();
                     }
                 }
             });
         }
         Ok(Remote {
             inner,
-            stdin,
-            child: Mutex::new(child),
+            writer,
+            child,
             next: AtomicU64::new(1),
+            session,
         })
+    }
+}
+
+/// Where progress notes go.
+pub type Note = Arc<dyn Fn(String) + Send + Sync>;
+
+/// The session on the host has ended, so there is nothing to reconnect to.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Gone(String);
+
+/// A started `leech serve`, past its hello line.
+struct Conn {
+    stdin: ChildStdin,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    child: Child,
+    /// The last lines it wrote to stderr.
+    stderr: Arc<Mutex<VecDeque<String>>>,
+}
+
+struct Supervisor {
+    ssh: Ssh,
+    session: Option<String>,
+    inner: Arc<Shared>,
+    writer: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    child: Arc<Mutex<Option<Child>>>,
+    events: mpsc::UnboundedSender<Event>,
+    note: Note,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+}
+
+/// Reads what the host sends; when the connection drops in a session,
+/// reconnects and sends again what is waiting for an answer.
+async fn supervise(mut s: Supervisor) {
+    loop {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match s.stdout.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let Ok(msg) = serde_json::from_str::<ServerMsg>(&line) else {
+                continue;
+            };
+            if let Some(e) = msg.event {
+                let _ = s.events.send(e);
+            }
+            if let Some(id) = msg.id {
+                let call = s.inner.pending.lock().unwrap().calls.remove(&id);
+                if let Some((tx, _)) = call {
+                    let _ = tx.send(match msg.err {
+                        Some(e) => Err(e),
+                        None => Ok(msg.ok.unwrap_or(Value::Null)),
+                    });
+                }
+            }
+        }
+        // Give stderr a moment to say why.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let why = s
+            .stderr
+            .lock()
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap_or_else(|| "the connection closed".into());
+        s.writer.lock().await.take();
+        s.child.lock().unwrap().take();
+        let Some(id) = s.session.clone().filter(|_| !s.inner.closing.is_cancelled()) else {
+            return s.inner.close(why);
+        };
+        (s.note)(format!("lost the connection to {} ({why}); reconnecting", s.ssh.host));
+        let args = format!(" --session {id} --attach");
+        let mut failures = 0u32;
+        let mut last = String::new();
+        let conn = loop {
+            let wait = Duration::from_secs((1u64 << failures.min(5)).min(30));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = s.inner.closing.cancelled() => return s.inner.close(why),
+            }
+            let quiet: Note = Arc::new(|_| {});
+            match s.ssh.open(&args, &*quiet).await {
+                Ok(conn) => break conn,
+                Err(e) if e.is::<Gone>() => return s.inner.close(e.to_string()),
+                Err(e) => {
+                    failures += 1;
+                    let msg = format!("{e:#}");
+                    if msg != last {
+                        (s.note)(format!("still cannot reach {}: {msg}; trying again", s.ssh.host));
+                        last = msg;
+                    }
+                }
+            }
+        };
+        (s.note)(format!("reconnected to {}", s.ssh.host));
+        let resend: Vec<Vec<u8>> = {
+            let p = s.inner.pending.lock().unwrap();
+            let mut calls: Vec<_> = p.calls.iter().map(|(id, (_, line))| (*id, line.clone())).collect();
+            calls.sort_by_key(|(id, _)| *id);
+            calls.into_iter().map(|(_, line)| line).collect()
+        };
+        let mut stdin = conn.stdin;
+        for line in resend {
+            if stdin.write_all(&line).await.is_err() {
+                break;
+            }
+        }
+        let _ = stdin.flush().await;
+        *s.writer.lock().await = Some(stdin);
+        *s.child.lock().unwrap() = Some(conn.child);
+        s.stdout = conn.stdout;
+        s.stderr = conn.stderr;
     }
 }
 
@@ -370,25 +491,44 @@ fn rust_arch(machine: &str) -> &str {
     }
 }
 
+/// Where a call's answer goes.
+type Answer = oneshot::Sender<Result<Value, String>>;
+
 #[derive(Default)]
 struct Pending {
-    calls: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
-    /// Why the connection closed, once it has.
+    /// Calls waiting for an answer, and what was sent, to send again
+    /// after reconnecting.
+    calls: HashMap<u64, (Answer, Vec<u8>)>,
+    /// Why the connection closed, once it has for good.
     closed: Option<String>,
 }
 
 struct Shared {
     host: String,
     pending: Mutex<Pending>,
+    /// Cancelled once the connection is gone for good.
     closed: CancellationToken,
+    /// Cancelled when this end is finishing: a drop is not reconnected.
+    closing: CancellationToken,
+}
+
+impl Shared {
+    fn close(&self, why: String) {
+        let mut p = self.pending.lock().unwrap();
+        p.closed = Some(why);
+        p.calls.clear();
+        self.closed.cancel();
+    }
 }
 
 /// `leech serve` running on a host.
 pub struct Remote {
     inner: Arc<Shared>,
-    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
-    child: Mutex<Child>,
+    /// Where requests go; `None` while reconnecting.
+    writer: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    child: Arc<Mutex<Option<Child>>>,
     next: AtomicU64,
+    session: Option<String>,
 }
 
 impl Remote {
@@ -399,23 +539,27 @@ impl Remote {
     pub async fn call(&self, req: Request) -> anyhow::Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
+        let mut line = serde_json::to_vec(&ClientMsg { id, req })?;
+        line.push(b'\n');
         {
             let mut p = self.inner.pending.lock().unwrap();
             if let Some(why) = &p.closed {
                 return Err(self.lost(why));
             }
-            p.calls.insert(id, tx);
+            p.calls.insert(id, (tx, line.clone()));
         }
-        let mut line = serde_json::to_vec(&ClientMsg { id, req })?;
-        line.push(b'\n');
         let written = {
-            let mut stdin = self.stdin.lock().await;
-            match stdin.as_mut() {
+            let mut w = self.writer.lock().await;
+            match w.as_mut() {
                 Some(s) => s.write_all(&line).await.and(s.flush().await),
                 None => Err(std::io::ErrorKind::BrokenPipe.into()),
             }
         };
-        if let Err(e) = written {
+        // In a session, a call that could not be sent goes out again once
+        // reconnected.
+        if let Err(e) = written
+            && self.session.is_none()
+        {
             self.inner.pending.lock().unwrap().calls.remove(&id);
             return Err(self.lost(&e.to_string()));
         }
@@ -429,26 +573,37 @@ impl Remote {
         }
     }
 
-    /// Resolves once the connection is gone.
+    /// Resolves once the connection is gone for good.
     pub async fn closed(&self) -> anyhow::Error {
         self.inner.closed.cancelled().await;
         let why = self.inner.pending.lock().unwrap().closed.clone();
         self.lost(why.as_deref().unwrap_or("the connection closed"))
     }
 
-    /// Ends the session: the far end stops when its stdin closes.
+    /// Ends the session: a host session is told to stop, and a plain one
+    /// stops when its stdin closes.
     pub async fn close(&self) {
-        self.stdin.lock().await.take();
+        self.inner.closing.cancel();
+        if self.session.is_some() && !self.inner.closed.is_cancelled() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.call(Request::Bye)).await;
+        }
+        self.writer.lock().await.take();
         let wait = async {
             loop {
-                if !matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
+                let done = match self.child.lock().unwrap().as_mut() {
+                    Some(c) => !matches!(c.try_wait(), Ok(None)),
+                    None => true,
+                };
+                if done {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        if tokio::time::timeout(Duration::from_secs(3), wait).await.is_err() {
-            let _ = self.child.lock().unwrap().start_kill();
+        if tokio::time::timeout(Duration::from_secs(3), wait).await.is_err()
+            && let Some(c) = self.child.lock().unwrap().as_mut()
+        {
+            let _ = c.start_kill();
         }
     }
 }
@@ -497,10 +652,10 @@ mod tests {
 
     #[test]
     fn the_script_is_one_line() {
-        let s = Ssh::new(&[], "box", None).script();
+        let s = Ssh::new(&[], "box", None).script("");
         assert_eq!(s.matches('\n').count(), 1);
         assert!(s.ends_with('\n'));
-        let s = Ssh::new(&[], "box", Some("/opt/my leech".into())).script();
+        let s = Ssh::new(&[], "box", Some("/opt/my leech".into())).script("");
         assert!(s.contains("'/opt/my leech'"));
     }
 

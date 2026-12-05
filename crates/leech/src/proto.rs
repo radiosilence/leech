@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped whenever a message changes shape. Both ends must agree.
-pub const PROTOCOL: &str = "leech/2";
+pub const PROTOCOL: &str = "leech/3";
 
 /// How often the control channel carries a heartbeat (a blank line) to
 /// `leech serve`.
@@ -68,6 +68,13 @@ pub enum RouteSpec {
     Proxy { url: String },
     /// A command whose stdio carries each connection (`ssh -W {host}:{port} …`).
     Command { argv: Vec<String> },
+    /// `first`, given `patience_ms` to connect, else `then`, tried afresh
+    /// for each connection.
+    Fallback {
+        first: Box<RouteSpec>,
+        patience_ms: u64,
+        then: Box<RouteSpec>,
+    },
 }
 
 /// Where a received file goes and what it should look like.
@@ -156,6 +163,9 @@ pub enum Request {
     },
     /// Stops whatever is being sent or received.
     Stop,
+    /// Ends a session for good: a host session stops, rather than waiting
+    /// for the other end to come back.
+    Bye,
     Apply {
         root: String,
         ops: Vec<Op>,

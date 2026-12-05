@@ -103,14 +103,20 @@ Exit status is 0 when everything was copied, 23 when some files were not (as rsy
 
 ## Bad links
 
+leech behaves like a BitTorrent client: once a transfer has started, either end, or both, can lose the network, sleep, or move to another network entirely, and the transfer carries on when they can reach each other again, with nothing on either side starting over.
+
+- On the host, the transfer runs in a session process detached from SSH (`~/.cache/leech/sessions`). SSH only carries its control channel, through a small relay. When SSH drops, the session keeps its transfer and its listening port, and waits up to a day for this end to come back before stopping.
+- This end reconnects SSH in the background, for as long as it is left running, and picks the session up again; requests that were waiting for an answer get it. Data connections are reopened separately as soon as the two ends can reach each other, resolving the host's name again each time, so a host whose address changed is found again (over Tailscale, by its MagicDNS name).
+- Each data connection tries the direct path first and SSH (`ssh -W`) when that does not get through within a few seconds, so a host that moves behind a NAT, or loses its open port, is still reached.
+- A transfer that moves no data for `--stall` seconds (120) is reported and waited out, not abandoned.
+- If the host session is gone (the host restarted, or nobody came back within a day), the copy starts again: finished files are then unchanged, and part files are checked and resumed. Running the same command again after an interruption does the same. `--retries N` gives up after N such starts in a row that moved no data, for scripts that must finish; by default there is no limit. Errors that another attempt cannot fix, such as an unknown host, refused authentication or a missing source, end the copy at once.
 - Each file is written to `.name.leech.part` beside its destination and renamed into place once all its pieces are verified, so a destination file is never half-written.
-- When the SSH connection drops, or no data moves for `--stall` seconds (120), the attempt is started again after a wait that grows to 30 seconds, for as long as leech is left running, as a BitTorrent client would. `--retries N` gives up instead after N attempts in a row that moved no data, for scripts that must finish. Finished files are then unchanged, and part files are checked and resumed. Running the same command again after an interruption does the same. Errors that another attempt cannot fix, such as an unknown host, refused authentication or a missing source, end the copy at once.
-- The far end hears from this one at least every 15 seconds. A host that loses the network may not notice SSH closing for hours, so `leech serve` stops by itself after 90 seconds without a word, rather than lingering beside the one the next attempt starts. A binary sent with `--no-keep` deletes itself as soon as it starts, so nothing is left behind however the run ends.
+- A session ends as soon as the copy does. One left waiting by a run that was interrupted (ctrl-c, a crash) is ended by the next run that copies into the same destination, which resumes from its part files, so two never write the same files. A binary sent with `--no-keep` deletes itself as soon as it starts, so nothing is left behind however the run ends.
 - A piece that fails verification three times, or that the sender can no longer read, fails the files it holds rather than the whole transfer: the source is most likely changing under it.
 
 ## Networking
 
-The host always listens and the machine running `leech` always connects, so only the host needs a reachable port (`--port` fixes it; any free port otherwise). leech first checks that the port can be reached at the address SSH connects to (`--connect ADDRESS` overrides it). If it cannot within three seconds, each data connection runs through SSH instead (`ssh -W`), which also happens with `--tunnel`. A host reached through SSH is remembered for a day, so later transfers skip the check; `--connect` and `--proxy` always try the route they name. A transfer that gets no data at all within 30 seconds over the direct path switches to SSH on its next attempt.
+The host always listens and the machine running `leech` always connects, so only the host needs a reachable port (`--port` fixes it; any free port otherwise). leech first checks that the port can be reached at the address SSH connects to (`--connect ADDRESS` overrides it). If it cannot within three seconds, each data connection runs through SSH instead (`ssh -W`), which also happens with `--tunnel`; if it can, each connection still falls back to SSH by itself when the direct path later stops working. A host reached through SSH is remembered for a day, so later transfers skip the check; `--connect` and `--proxy` always try the route they name. A transfer that gets no data at all within 30 seconds over the direct path switches to SSH on its next attempt.
 
 `--proxy socks5://host:port` or `http://host:port` (or `LEECH_PROXY`) makes the data connections through a proxy. Host names are passed to the proxy unresolved, so a rule-based proxy such as sbr can route by domain.
 
@@ -147,7 +153,7 @@ leech ls box:backup      # list a directory, here or on a host
 
 ## How it works
 
-1. Both sides are opened: a worker in this process for a local path, `ssh host sh` running a one-line script that starts `leech serve --stdio` for a remote one. The two then exchange JSON lines.
+1. Both sides are opened: a worker in this process for a local path, `ssh host sh` running a one-line script that starts a host session (`leech serve --stdio --session ID`) for a remote one, detached from SSH, and relays to it. The two then exchange JSON lines.
 2. Both trees are listed in parallel and the plan is made here: what to send, which directories, symlinks and empty files to create, what to delete.
 3. The sender hashes the files to send into a private torrent, in parallel and remembering piece hashes of unchanged files in `~/.cache/leech/pieces` for next time. The torrent carries a random nonce, so its info hash cannot be guessed.
 4. The receiver checks what it already holds (part files and old versions), then the two connect and the receiver fetches the remaining pieces in order, renaming each file into place as it completes.

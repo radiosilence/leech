@@ -298,6 +298,126 @@ fn serve_stops_when_the_other_end_goes_quiet() {
     let _ = child.wait();
 }
 
+/// Kills the control connection of the leech running as `pid`, as a dropped
+/// link would: its ssh (with the fake one, a shell) and the relay that ssh
+/// started on the "host". The session the relay talks to is detached from
+/// both, and stays.
+fn drop_control(pid: u32) {
+    let out = Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
+    let ssh: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert!(!ssh.is_empty(), "no control connection to drop");
+    for p in &ssh {
+        let _ = Command::new("pkill").args(["-KILL", "-P", p]).status();
+        let _ = Command::new("kill").args(["-KILL", p]).status();
+    }
+}
+
+#[test]
+fn a_transfer_carries_on_when_the_control_connection_drops() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let data = bytes(24_000_000, 7);
+    let src = home.join("big.bin");
+    fs::write(&src, &data).unwrap();
+    for (from, to, name) in [
+        (src.display().to_string(), "roam:pushed.bin".to_string(), "pushed.bin"),
+        (
+            "roam:big.bin".to_string(),
+            home.join("pulled.bin").display().to_string(),
+            "pulled.bin",
+        ),
+    ] {
+        let child = leech(home)
+            .args(["--limit", "8M"])
+            .arg(&from)
+            .arg(&to)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let part = home.join(format!(".{name}.leech.part"));
+        eventually("the transfer to start", || part.exists());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop_control(child.id());
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(err.contains("reconnected to roam"), "{err}");
+        // The same session carried on: nothing was started again.
+        assert!(!err.contains("attempts"), "{err}");
+        assert_eq!(fs::read(home.join(name)).unwrap(), data);
+    }
+}
+
+#[test]
+fn a_transfer_starts_again_when_the_host_session_is_gone() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let data = bytes(24_000_000, 9);
+    let src = home.join("big.bin");
+    fs::write(&src, &data).unwrap();
+    let child = leech(home)
+        .args(["--limit", "8M"])
+        .arg(&src)
+        .arg("reboot:got.bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let part = home.join(".got.bin.leech.part");
+    eventually("the transfer to start", || part.exists());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // Everything leech runs on this "host", as a reboot would leave it.
+    let bin = home.join(".cache/leech/bin");
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-f", &format!("{}/leech-.* serve", bin.display())])
+        .status();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("attempts"), "{err}");
+    assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
+}
+
+/// Session processes running on the fake host at `home`.
+fn host_sessions(home: &Path) -> usize {
+    let bin = home.join(".cache/leech/bin");
+    let out = Command::new("pgrep")
+        .args(["-f", &format!("{}/leech-.* serve --stdio --session", bin.display())])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().count()
+}
+
+#[test]
+fn a_new_run_takes_over_from_a_session_left_waiting() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let data = bytes(24_000_000, 11);
+    let src = home.join("big.bin");
+    fs::write(&src, &data).unwrap();
+    let mut first = leech(home)
+        .args(["--limit", "8M"])
+        .arg(&src)
+        .arg("again:got.bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually("the transfer to start", || home.join(".got.bin.leech.part").exists());
+    // Gone without a word, as after ctrl-c or a crash: the host session
+    // waits for it.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    eventually("the relay to go", || host_sessions(home) == 1);
+    run(leech(home).arg(&src).arg("again:got.bin"));
+    assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
+    eventually("every session to stop", || host_sessions(home) == 0);
+}
+
 #[test]
 fn shares_and_gets_a_public_torrent() {
     use std::io::{BufRead, BufReader};

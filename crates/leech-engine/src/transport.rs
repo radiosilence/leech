@@ -147,6 +147,14 @@ pub enum Route {
     /// A command whose stdin and stdout carry the connection. `{host}` and
     /// `{port}` in its arguments are replaced with the peer's.
     Command(Vec<String>),
+    /// `first`, given `patience` to connect, and `then` when it cannot: each
+    /// connection tries afresh, so a peer that moves behind a NAT, or out
+    /// from behind one, is still reached.
+    Fallback {
+        first: Box<Route>,
+        patience: Duration,
+        then: Box<Route>,
+    },
 }
 
 #[derive(Clone)]
@@ -168,8 +176,26 @@ impl Default for Connector {
 
 impl Connector {
     pub async fn connect(&self, addr: &PeerAddr) -> io::Result<PeerStream> {
-        let fut = async {
-            let raw = self.raw(addr).await?;
+        tokio::time::timeout(self.timeout, self.via(&self.route, addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connecting to {addr} timed out")))?
+    }
+
+    /// Connects over `route`, TLS included, so a fallback also covers a path
+    /// that lets TCP through but nothing after it.
+    fn via<'a>(
+        &'a self,
+        route: &'a Route,
+        addr: &'a PeerAddr,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<PeerStream>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Route::Fallback { first, patience, then } = route {
+                return match tokio::time::timeout(*patience, self.via(first, addr)).await {
+                    Ok(Ok(s)) => Ok(s),
+                    _ => self.via(then, addr).await,
+                };
+            }
+            let raw = raw(route, addr).await?;
             match &self.tls {
                 None => Ok(raw),
                 Some(cfg) => {
@@ -179,36 +205,39 @@ impl Connector {
                     Ok(Box::new(s) as PeerStream)
                 }
             }
-        };
-        tokio::time::timeout(self.timeout, fut)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connecting to {addr} timed out")))?
+        })
     }
+}
 
-    async fn raw(&self, addr: &PeerAddr) -> io::Result<PeerStream> {
-        match &self.route {
+fn raw<'a>(
+    route: &'a Route,
+    addr: &'a PeerAddr,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<PeerStream>> + Send + 'a>> {
+    Box::pin(async move {
+        match route {
             Route::Direct => {
                 let s = match addr {
                     PeerAddr::Ip(a) => TcpStream::connect(a).await?,
                     PeerAddr::Host(h, p) => TcpStream::connect((h.as_str(), *p)).await?,
                 };
                 tune(&s);
-                Ok(Box::new(s))
+                Ok(Box::new(s) as PeerStream)
             }
             Route::Proxy(Proxy::Socks5 { addr: proxy, auth }) => {
                 let mut s = TcpStream::connect(proxy.as_str()).await?;
                 tune(&s);
                 socks5_connect(&mut s, addr, auth.as_ref()).await?;
-                Ok(Box::new(s))
+                Ok(Box::new(s) as PeerStream)
             }
             Route::Proxy(Proxy::Http { addr: proxy, auth }) => {
                 let s = TcpStream::connect(proxy.as_str()).await?;
                 tune(&s);
-                Ok(Box::new(http_connect(s, addr, auth.as_ref()).await?))
+                Ok(Box::new(http_connect(s, addr, auth.as_ref()).await?) as PeerStream)
             }
-            Route::Command(argv) => Ok(Box::new(command_stream(argv, addr)?)),
+            Route::Command(argv) => Ok(Box::new(command_stream(argv, addr)?) as PeerStream),
+            Route::Fallback { .. } => Err(io::Error::other("a fallback route is taken by Connector::via")),
         }
-    }
+    })
 }
 
 fn tune(s: &TcpStream) {

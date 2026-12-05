@@ -143,7 +143,8 @@ impl Worker {
                 }
                 reply(())
             }
-            Request::Stop => {
+            // A host session handles Bye itself; elsewhere it is Stop.
+            Request::Stop | Request::Bye => {
                 self.stop().await;
                 reply(())
             }

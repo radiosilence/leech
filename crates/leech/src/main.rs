@@ -92,9 +92,10 @@ struct CopyArgs {
     /// removals are carried over too.
     #[arg(short = 'w', long, conflicts_with = "dry_run")]
     watch: bool,
-    /// Give up after N attempts in a row lose the connection or stall
-    /// without moving any data. By default leech keeps trying until
-    /// interrupted.
+    /// Give up after N fresh starts in a row that moved no data. A start
+    /// is needed only when the host session is gone (the host restarted,
+    /// say); a dropped connection is reconnected without one. By default
+    /// leech keeps trying until interrupted.
     #[arg(long, value_name = "N")]
     retries: Option<u32>,
     #[command(flatten)]
@@ -154,7 +155,8 @@ struct NetArgs {
     /// it in the host's cache for next time.
     #[arg(long)]
     no_keep: bool,
-    /// Start an attempt again after this many seconds without data.
+    /// Warn after this many seconds without data. A stalled transfer is
+    /// waited out, as connections are reopened, not abandoned.
     #[arg(long, default_value_t = 120, value_name = "SECONDS")]
     stall: u64,
 }
@@ -281,6 +283,13 @@ enum Cmd {
         /// run).
         #[arg(long, hide = true)]
         unlink: bool,
+        /// Serve the session with this id, which outlives the connection,
+        /// starting it if need be.
+        #[arg(long, hide = true, value_name = "ID")]
+        session: Option<String>,
+        /// With --session: only reach a session already running.
+        #[arg(long, hide = true, requires = "session")]
+        attach: bool,
     },
 }
 
@@ -291,6 +300,23 @@ fn main() -> ExitCode {
         .completer("leech")
         .complete();
     let cli = Cli::parse();
+    // A session is forked off before any thread exists.
+    #[cfg(unix)]
+    if let Some(Cmd::Serve {
+        session: Some(id),
+        attach,
+        unlink,
+        ..
+    }) = &cli.command
+    {
+        return match serve::session(id, *attach, *unlink) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("leech serve: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let serving = matches!(cli.command, Some(Cmd::Serve { .. }));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -349,6 +375,7 @@ async fn run(cli: Cli) -> ExitCode {
             stdio,
             protocol,
             unlink,
+            ..
         }) => {
             if protocol {
                 println!("{}", proto::PROTOCOL);
@@ -667,7 +694,7 @@ async fn ls(location: &str, json: bool, rsh: &str, remote_leech: Option<String>)
         Location::Local(_) => Endpoint::Local(Worker::new(tx)?),
         Location::Remote { host, .. } => Endpoint::Remote(
             Ssh::new(&rsh_argv(rsh)?, host, remote_leech)
-                .connect(tx, &|m| eprintln!("{m}"))
+                .connect(tx, std::sync::Arc::new(|m| eprintln!("{m}")), None)
                 .await?,
         ),
     };
