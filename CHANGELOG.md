@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.2
+
+### Fixed
+
+- **Low rate limits no longer stall connections.** Queued uploads wait for the limit one block at a time instead of stacking up debt that later blocks queued behind for tens of seconds, a connection held back by the limit keeps answering keepalives, cancels and stops, and a block whose peer was choked during the wait is not sent.
+- **`--limit` reads bytes and bits by case.** `2MBps` and `2MB` are bytes a second and `10Mb` and `10mbps` are bits, as network speeds are written; previously `2MBps` was read as bits and `10Mb` as bytes.
+- **Direct routes are no longer abandoned for SSH on slow links.** A direct data connection is given three seconds before SSH carries the transfer, instead of SSH being declared the winner as soon as `ssh -W` started; `--connect` and `--proxy` are no longer overridden by a host remembered as needing SSH.
+- **Remembered hosts survive concurrent runs.** The list of hosts reached through SSH is written to a temporary file and renamed into place.
+
 ## 0.0.1
 
 ### Added
