@@ -14,6 +14,7 @@ fn leech(home: &Path) -> Command {
     c.env("FAKE_SSH_HOME", home)
         .env("XDG_CACHE_HOME", home.join("local-cache"))
         .env("LEECH_RSH", fake_ssh())
+        .env("LEECH_RELEASES", format!("file://{}/no-releases", home.display()))
         .env_remove("LEECH_PROXY");
     c
 }
@@ -281,4 +282,63 @@ fn shares_and_gets_a_public_torrent() {
         .find(|v| v["type"] == "done")
         .unwrap();
     assert_eq!(done["downloaded"], 0, "{done}");
+}
+
+#[test]
+fn a_host_gets_the_release_binary_or_none_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("remote-home");
+    fs::create_dir(&home).unwrap();
+    let src = t.path().join("src");
+    tree(&src);
+
+    // Nothing is left on the host with --no-keep.
+    run(leech(&home)
+        .arg("--no-keep")
+        .arg(format!("{}/", src.display()))
+        .arg("box:once"));
+    same(&src, &home.join("once"));
+    assert!(!home.join(".cache/leech/bin").exists());
+
+    // A release laid out as GitHub serves it, holding this binary. A glibc
+    // build sends the release rather than itself.
+    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+        return;
+    }
+    let arch = std::env::consts::ARCH;
+    let releases = t.path().join("releases");
+    let dir = releases.join(format!("v{}", env!("CARGO_PKG_VERSION")));
+    fs::create_dir_all(&dir).unwrap();
+    let staged = t.path().join("staged");
+    fs::create_dir(&staged).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_leech"), staged.join("leech")).unwrap();
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(dir.join(format!("leech-linux-{arch}.tar.gz")))
+        .arg("-C")
+        .arg(&staged)
+        .arg("leech")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let o = run(leech(&home)
+        .env("LEECH_RELEASES", format!("file://{}", releases.display()))
+        .arg(format!("{}/", src.display()))
+        .arg("box:released"));
+    assert!(
+        stderr(&o).contains("installing leech on box") && stderr(&o).contains("release"),
+        "{}",
+        stderr(&o)
+    );
+    same(&src, &home.join("released"));
+    let kept: Vec<_> = fs::read_dir(home.join(".cache/leech/bin")).unwrap().collect();
+    assert_eq!(kept.len(), 1);
+    // Downloaded once, then kept here for other hosts.
+    assert!(
+        home.join(format!(
+            "local-cache/leech/bin/{}/leech-linux-{arch}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .exists()
+    );
 }

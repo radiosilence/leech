@@ -22,7 +22,7 @@ mise use -g github:radiosilence/leech
 
 Release binaries are built for Linux (static, so they run on any distribution) and macOS, on x86-64 and ARM64, with a best-effort Windows build. From source: `cargo install --locked --git https://github.com/radiosilence/leech leech`.
 
-Only the machine running `leech` needs it. A host without a leech that speaks the same protocol gets one over the SSH connection: this binary when the host has the same operating system and architecture, otherwise the matching release binary, downloaded here (and kept in `~/.cache/leech/bin`) so the host needs no internet access. The host keeps one copy in its `~/.cache/leech/bin` for next time; `--remote-leech PATH` points at an installed leech instead.
+Only the machine running `leech` needs it. Nothing is built on a host: one without a leech that speaks the same protocol is sent a ready-made binary over the SSH connection, gzipped when the host has gzip. That is this binary when the host has the same operating system and architecture (and this one is static), otherwise the release binary for the host, downloaded here once and kept in `~/.cache/leech/bin`, so the host needs no internet access. The host keeps that one copy in its `~/.cache/leech/bin` for next time, older versions removed; `--no-keep` runs it from a temporary file deleted when the transfer ends instead, and `--remote-leech PATH` uses a leech already there.
 
 ## Copying
 

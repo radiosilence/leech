@@ -34,6 +34,9 @@ pub struct Ssh {
     pub host: String,
     /// The path of leech on the host, instead of looking for it.
     pub remote_leech: Option<String>,
+    /// Keep a leech installed on the host in its cache for next time, rather
+    /// than removing it when the session ends.
+    pub keep: bool,
 }
 
 /// The connection to the host was lost, or never made: worth trying again.
@@ -51,6 +54,7 @@ impl Ssh {
             },
             host: host.to_string(),
             remote_leech,
+            keep: true,
         }
     }
 
@@ -107,14 +111,31 @@ impl Ssh {
                  /opt/homebrew/bin/leech /usr/local/bin/leech"
             ),
         };
+        // On a miss the host says what it is and whether it has gzip, reads
+        // the binary's length and then the binary (gzipped if it can), and
+        // either keeps it as the only leech in its cache or runs it from a
+        // temporary file that goes when the session ends.
+        let install = if self.keep {
+            format!(
+                "t=\"$d/.leech-{version}.$$\"; mkdir -p \"$d\" && head -c \"$n\" | $z > \"$t\" && chmod 755 \"$t\" \
+                 && mv -f \"$t\" \"$d/leech-{version}\" && {{ for o in \"$d\"/leech-*; do \
+                 [ \"$o\" = \"$d/leech-{version}\" ] || rm -f \"$o\"; done; \
+                 exec \"$d/leech-{version}\" serve --stdio; }}; rm -f \"$t\"; echo LEECH-FAILED"
+            )
+        } else {
+            "t=$(mktemp \"${TMPDIR:-/tmp}/leech.XXXXXX\") && head -c \"$n\" | $z > \"$t\" && chmod 755 \"$t\" \
+             && \"$t\" serve --protocol >/dev/null 2>&1 && {{ \"$t\" serve --stdio; rm -f \"$t\"; exit; }}; \
+             rm -f \"$t\"; echo LEECH-FAILED"
+                .replace("{{", "{")
+                .replace("}}", "}")
+        };
         format!(
             "d=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/leech/bin\"; \
              for c in {candidates}; do \
              if command -v \"$c\" >/dev/null 2>&1 && [ \"$(\"$c\" serve --protocol 2>/dev/null)\" = {PROTOCOL} ]; \
              then exec \"$c\" serve --stdio; fi; done; \
-             echo \"LEECH-MISSING $(uname -s) $(uname -m)\"; read n; t=\"$d/.leech-{version}.$$\"; \
-             mkdir -p \"$d\" && head -c \"$n\" > \"$t\" && chmod 755 \"$t\" && mv -f \"$t\" \"$d/leech-{version}\" \
-             && exec \"$d/leech-{version}\" serve --stdio; rm -f \"$t\"; echo \"LEECH-FAILED\"\n"
+             if command -v gzip >/dev/null 2>&1; then g=gzip z=\"gzip -dc\"; else g=plain z=cat; fi; \
+             echo \"LEECH-MISSING $(uname -s) $(uname -m) $g\"; read n; {install}\n"
         )
     }
 
@@ -197,29 +218,25 @@ impl Ssh {
             if let Some(rest) = l.strip_prefix("LEECH-MISSING") {
                 let mut it = rest.split_whitespace();
                 let (os, arch) = (it.next().unwrap_or("?"), it.next().unwrap_or("?"));
+                let gzip = it.next() == Some("gzip");
                 if self.remote_leech.is_some() {
                     bail!("{} cannot run leech at the path given", self.host);
                 }
-                if rust_os(os) != std::env::consts::OS || rust_arch(arch) != std::env::consts::ARCH {
-                    bail!(
-                        "leech is not installed on {} ({os} {arch}), and this copy is built for {} {}: \
-                         install leech there, or give its path with --remote-leech",
-                        self.host,
-                        std::env::consts::OS,
-                        std::env::consts::ARCH
-                    );
-                }
-                let exe = std::env::current_exe().context("finding this executable")?;
-                let bytes = tokio::fs::read(&exe)
+                let (bytes, from) = crate::install::binary_for(rust_os(os), rust_arch(arch), note)
                     .await
-                    .with_context(|| format!("reading {}", exe.display()))?;
+                    .with_context(|| format!("leech is not installed on {} ({os} {arch})", self.host))?;
+                let payload = if gzip {
+                    tokio::task::spawn_blocking(move || crate::install::gzip(&bytes)).await??
+                } else {
+                    bytes
+                };
                 note(format!(
-                    "installing leech on {} ({})",
+                    "installing leech on {} ({}, {from})",
                     self.host,
-                    crate::units::bytes(bytes.len() as u64)
+                    crate::units::bytes(payload.len() as u64)
                 ));
-                stdin.write_all(format!("{}\n", bytes.len()).as_bytes()).await?;
-                stdin.write_all(&bytes).await?;
+                stdin.write_all(format!("{}\n", payload.len()).as_bytes()).await?;
+                stdin.write_all(&payload).await?;
                 stdin.flush().await?;
                 continue;
             }

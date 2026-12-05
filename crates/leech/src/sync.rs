@@ -50,6 +50,8 @@ pub struct Options {
     /// The address to dial the host at, instead of its SSH host name.
     pub connect: Option<String>,
     pub remote_leech: Option<String>,
+    /// Keep a leech installed on the host for next time.
+    pub keep_remote: bool,
     pub retries: u32,
     /// An attempt that moves no data for this long is started again.
     pub stall: Duration,
@@ -70,6 +72,7 @@ impl Default for Options {
             port: 0,
             connect: None,
             remote_leech: None,
+            keep_remote: true,
             retries: 5,
             stall: Duration::from_secs(120),
         }
@@ -272,7 +275,8 @@ async fn open(
     match loc {
         Location::Local(_) => Ok(Endpoint::Local(Worker::new(tx)?)),
         Location::Remote { host, .. } => {
-            let ssh = Ssh::new(&opts.rsh, host, opts.remote_leech.clone());
+            let mut ssh = Ssh::new(&opts.rsh, host, opts.remote_leech.clone());
+            ssh.keep = opts.keep_remote;
             let report = report.clone();
             let note = move |message| report(Report::Note { message });
             Ok(Endpoint::Remote(ssh.connect(tx, &note).await?))

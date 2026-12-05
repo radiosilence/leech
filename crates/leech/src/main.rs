@@ -5,6 +5,7 @@
 mod complete;
 mod filter;
 mod hashcache;
+mod install;
 mod location;
 mod net;
 mod plan;
@@ -137,6 +138,10 @@ struct NetArgs {
     /// installed).
     #[arg(long, value_name = "PATH")]
     remote_leech: Option<String>,
+    /// Remove a leech installed on the host when done, rather than keeping
+    /// it in the host's cache for next time.
+    #[arg(long)]
+    no_keep: bool,
     /// Start an attempt again after this many seconds without data.
     #[arg(long, default_value_t = 120, value_name = "SECONDS")]
     stall: u64,
@@ -382,6 +387,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
         port: a.net.port,
         connect: a.net.connect,
         remote_leech: a.net.remote_leech,
+        keep_remote: !a.net.no_keep,
         retries: a.retries,
         stall: Duration::from_secs(a.net.stall.max(5)),
     };
