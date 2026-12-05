@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 /// Times the bytes in flight per measured rate × round trip. The round trip
 /// is the shortest seen, of a request with empty queues; a busy path also
 /// holds data in the sender's socket buffer and in queues along the way,
-/// which the shortest round trip does not see. A twofold margin was found to
-/// settle short of the link with such buffers in the path; fourfold also
-/// leaves room for the rate to grow into.
+/// which the shortest round trip does not see. With a twofold margin, such
+/// buffers keep the path short of full; fourfold covers them and leaves room
+/// for the rate to grow into.
 const GAIN: f64 = 4.0;
 /// How far back the highest rate is remembered.
 const RATE_MEMORY: Duration = Duration::from_secs(1);
@@ -53,9 +53,16 @@ impl Window {
         }
     }
 
-    /// Records that requests were sent at `now`.
-    pub(crate) fn requested(&mut self, now: Instant) {
-        self.interval_start.get_or_insert(now);
+    /// Records that requests were sent at `now`. `idle` says none were
+    /// outstanding, so the time since the last delivery is not part of any
+    /// rate sample.
+    pub(crate) fn requested(&mut self, now: Instant, idle: bool) {
+        if idle {
+            self.interval_start = Some(now);
+            self.interval_bytes = 0;
+        } else {
+            self.interval_start.get_or_insert(now);
+        }
     }
 
     /// Records one request's round trip.
@@ -121,7 +128,7 @@ mod tests {
         let path = rate * rtt.as_secs_f64();
         let mut window = w.target(*t, FLOOR, CAP) as f64;
         for _ in 0..rounds {
-            w.requested(*t);
+            w.requested(*t, false);
             *t += rtt;
             w.latency(rtt);
             w.delivered(*t, window.min(path) as u64);
@@ -168,7 +175,7 @@ mod tests {
         let t0 = Instant::now();
         let mut w = Window::new();
         let asked = t0 + Duration::from_secs(5);
-        w.requested(asked);
+        w.requested(asked, true);
         w.latency(10 * MS);
         w.delivered(asked + 20 * MS, 1_000_000);
         assert!(
@@ -179,10 +186,28 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_gap_is_not_part_of_a_sample() {
+        let t0 = Instant::now();
+        let mut w = Window::new();
+        w.requested(t0, true);
+        w.latency(10 * MS);
+        w.delivered(t0 + 10 * MS, 100_000);
+        // Nothing outstanding for a second; then a fresh burst.
+        let later = t0 + Duration::from_secs(1);
+        w.requested(later, true);
+        w.delivered(later + 20 * MS, 1_000_000);
+        assert!(
+            (w.rate(later + 20 * MS) - 50e6).abs() < 1e3,
+            "{}",
+            w.rate(later + 20 * MS)
+        );
+    }
+
+    #[test]
     fn old_rates_are_forgotten() {
         let t0 = Instant::now();
         let mut w = Window::new();
-        w.requested(t0);
+        w.requested(t0, true);
         w.latency(10 * MS);
         w.delivered(t0 + 20 * MS, 10 << 20);
         assert!(w.target(t0 + 20 * MS, 1000, u64::MAX) > 1000);

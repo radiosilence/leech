@@ -558,31 +558,34 @@ async fn relayed_transfer(link: &Link, len: usize) -> f64 {
     rate
 }
 
-/// A connection grows its request queue within a few round trips of
-/// starting, rather than holding a fixed number until it has timed a rate
-/// over a second. Over a link of 80 ms round trip and 40 MB/s, which holds
-/// 200 blocks, the queue passes 96 requests within the first 900 ms; a
-/// fixed start of 64 until the first one-second rate sample never does.
+/// A connection grows its request queue within a few round trips of its
+/// first request, before it has timed a rate over a second. Over a link of
+/// 80 ms round trip and 40 MB/s, which holds 200 blocks, the queue passes 96
+/// requests within 800 ms of the first.
 #[tokio::test(flavor = "multi_thread")]
 async fn request_queue_grows_within_round_trips() {
     let link = Link::new(Duration::from_millis(40), Some(40e6));
     let (_seeder, _receiver, l, _) = start_relayed(&link, 32 << 20).await;
-    let start = std::time::Instant::now();
+    let outstanding = || l.torrent.stats().peers.iter().map(|p| p.outstanding).max().unwrap_or(0);
     let mut most = 0;
-    while start.elapsed() < Duration::from_millis(900) {
-        most = l
-            .torrent
-            .stats()
-            .peers
-            .iter()
-            .map(|p| p.outstanding)
-            .max()
-            .unwrap_or(0)
-            .max(most);
+    for _ in 0..1000 {
+        most = outstanding();
+        if most > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(most > 0, "no requests within 5 s of connecting");
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        most = outstanding().max(most);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    eprintln!("{most} requests outstanding at most in the first 900 ms");
-    assert!(most > 96, "at most {most} requests outstanding in the first 900 ms");
+    eprintln!("{most} requests outstanding at most within 800 ms of the first");
+    assert!(
+        most > 96,
+        "at most {most} requests outstanding within 800 ms of the first"
+    );
 }
 
 /// One connection carries most of what a plain stream does over a short

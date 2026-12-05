@@ -6,7 +6,7 @@
 //! reading side never waits on the socket: two peers uploading to each other
 //! cannot stall with both waiting to write.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,15 +36,19 @@ const UPLOADS_IN_FLIGHT: usize = 16;
 const DATA_QUEUE: usize = 4;
 /// Largest block we serve. Peers ask for 16 KiB; some ask for more.
 const MAX_BLOCK: u32 = 128 * 1024;
-/// Seconds of the smoothed rate to keep requested, and the fewest requests
-/// kept before a rate is known. Once the rate is known this fills paths of
-/// tens of milliseconds; the measured window (see [`Window`]) raises the
-/// queue above it at the start of a connection, where the rate is not yet
-/// known, and on round trips too long for it.
+/// Seconds of the smoothed rate to keep requested. Once the rate is known
+/// this fills paths of tens of milliseconds; the measured window (see
+/// [`Window`]) raises the queue above it at the start of a connection, where
+/// the rate is not yet known, and on round trips too long for it.
 const QUEUE_SECONDS: f64 = 3.0;
+/// The fewest requests kept by the rate-based sizing, and all it keeps
+/// before a rate is known.
 const INITIAL_QUEUE: usize = 64;
 /// Requests the measured window keeps beyond its rate × round trip.
 const MIN_QUEUE: usize = 16;
+/// Round trips shorter than this are not real: a reply that crossed a
+/// fresh request for the same block.
+const MIN_LATENCY: Duration = Duration::from_micros(100);
 /// Requests another connection has held this long are asked for here too.
 const STALE_AFTER: Duration = Duration::from_secs(15);
 /// Keepalive interval. Short, so NAT and proxy state on the path survives.
@@ -84,7 +88,13 @@ struct Conn {
     am_interested: bool,
     peer_choking: bool,
     got_bitfield: bool,
-    outstanding: HashMap<BlockRef, Instant>,
+    /// Requests sent and not yet answered: when each was sent, and whether
+    /// its round trip can be timed.
+    outstanding: HashMap<BlockRef, (Instant, bool)>,
+    /// Requests given up (choked, cancelled) that the peer may still answer.
+    /// A block asked for again while in here is not timed, since the reply
+    /// may be to the earlier request.
+    abandoned: HashSet<BlockRef>,
     uploads_queued: VecDeque<BlockRef>,
     uploads: FuturesUnordered<Upload>,
     peer_ext: ExtHandshake,
@@ -136,6 +146,7 @@ pub(crate) async fn run(
         peer_choking: true,
         got_bitfield: false,
         outstanding: HashMap::new(),
+        abandoned: HashSet::new(),
         uploads_queued: VecDeque::new(),
         uploads: FuturesUnordered::new(),
         peer_ext: ExtHandshake::default(),
@@ -299,6 +310,7 @@ impl Conn {
         let mut s = self.t.state.lock().unwrap();
         for (b, _) in self.outstanding.drain() {
             s.picker.release(self.id, b);
+            self.abandoned.insert(b);
         }
         self.counters.outstanding.store(0, Ordering::Relaxed);
     }
@@ -504,9 +516,13 @@ impl Conn {
             }
         }
         let now = Instant::now();
-        if let Some(asked) = self.outstanding.remove(&b) {
-            self.window.latency(now.duration_since(asked));
+        if let Some((asked, timed)) = self.outstanding.remove(&b) {
+            let latency = now.duration_since(asked);
+            if timed && latency >= MIN_LATENCY {
+                self.window.latency(latency);
+            }
         }
+        self.abandoned.remove(&b);
         self.counters
             .outstanding
             .store(self.outstanding.len() as u64, Ordering::Relaxed);
@@ -586,6 +602,7 @@ impl Conn {
             Cmd::Have(p) => self.send(Message::Have(p))?,
             Cmd::Cancel(b) => {
                 if self.outstanding.remove(&b).is_some() {
+                    self.abandoned.insert(b);
                     self.counters
                         .outstanding
                         .store(self.outstanding.len() as u64, Ordering::Relaxed);
@@ -675,10 +692,16 @@ impl Conn {
             picker.pick(self.id, &p.bits, want, now, STALE_AFTER, &mut picked);
         }
         if !picked.is_empty() {
-            self.window.requested(now);
+            self.window.requested(now, self.outstanding.is_empty());
+        }
+        // Blocks abandoned long ago and never asked for here again need not
+        // be remembered for ever.
+        if self.abandoned.len() > 2 * MAX_QUEUED {
+            self.abandoned.clear();
         }
         for &b in &picked {
-            self.outstanding.insert(b, now);
+            let timed = !self.abandoned.remove(&b);
+            self.outstanding.insert(b, (now, timed));
             self.send(Message::Request(b))?;
         }
         self.counters
