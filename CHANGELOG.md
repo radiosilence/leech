@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.3
+
+### Added
+
+- **`leech completions SHELL`.** Prints the completion setup for bash, zsh, fish, elvish or PowerShell, the same as `COMPLETE=SHELL leech`; the code calls `leech` through `PATH`, so a saved copy keeps working after an upgrade.
+
+### Changed
+
+- **README.** Install covers shell completion, and a quickstart walks through copying, mirroring, pulling, rate limits, proxies and public torrents.
+
+### Fixed
+
+- **Deletions are reported when nothing else changed.** A `--delete` run that only removed files said "nothing to send" without the count.
+
 ## 0.0.2
 
 ### Fixed
