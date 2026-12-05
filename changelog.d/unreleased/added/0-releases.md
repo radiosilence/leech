@@ -1,0 +1,1 @@
+- **Release binaries.** Each release publishes static Linux and macOS binaries for x86-64 and ARM64 (and Windows when it builds), installable with `mise use -g github:radiosilence/leech`; `just release` opens the release pull request.

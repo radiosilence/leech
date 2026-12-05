@@ -17,10 +17,12 @@ SSH is used only where it is good: authenticating and starting the far end. The 
 ## Install
 
 ```sh
-cargo install --locked --path crates/leech
+mise use -g github:radiosilence/leech
 ```
 
-Nothing needs installing on the hosts. If a host has no leech that speaks the same protocol, leech copies itself there over the SSH connection and keeps it in `~/.cache/leech/bin`, so this works when both machines share an operating system and architecture. For a host that differs, install leech there or point at it with `--remote-leech PATH`. Release builds for Linux should be static (musl) so they run on any distribution.
+Release binaries are built for Linux (static, so they run on any distribution) and macOS, on x86-64 and ARM64, with a best-effort Windows build. From source: `cargo install --locked --git https://github.com/radiosilence/leech leech`.
+
+Only the machine running `leech` needs it. A host without a leech that speaks the same protocol gets one over the SSH connection: this binary when the host has the same operating system and architecture, otherwise the matching release binary, downloaded here (and kept in `~/.cache/leech/bin`) so the host needs no internet access. The host keeps one copy in its `~/.cache/leech/bin` for next time; `--remote-leech PATH` points at an installed leech instead.
 
 ## Copying
 
