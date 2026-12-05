@@ -60,5 +60,9 @@ if "-W" in opts:
 
 home = os.environ["FAKE_SSH_HOME"]
 env = {"HOME": home, "PATH": "/usr/bin:/bin", "SHELL": "/bin/sh"}
+# Timings a test shortens apply on the "host" too.
+for k in ("LEECH_SILENCE", "LEECH_LINGER"):
+    if k in os.environ:
+        env[k] = os.environ[k]
 os.chdir(home)
 os.execve("/bin/sh", ["sh", "-c", " ".join(rest[1:])], env)

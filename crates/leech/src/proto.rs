@@ -11,15 +11,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped whenever a message changes shape. Both ends must agree.
-pub const PROTOCOL: &str = "leech/3";
+pub const PROTOCOL: &str = "leech/4";
 
-/// How often the control channel carries a heartbeat (a blank line) to
-/// `leech serve`.
-pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long either end waits on a silent control channel before taking the
+/// connection to be dead. `LEECH_SILENCE` (seconds) overrides it, for tests.
+pub fn silence() -> std::time::Duration {
+    std::env::var("LEECH_SILENCE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(std::time::Duration::from_secs(90), std::time::Duration::from_secs)
+}
 
-/// How long `leech serve` waits on a silent control channel before taking
-/// the other end to be gone, stopping and cleaning up.
-pub const SILENCE: std::time::Duration = std::time::Duration::from_secs(90);
+/// How often each end sends a heartbeat, so that the other never sees
+/// [`silence`] on a live connection: a blank line from the client, `{}`
+/// from the host.
+pub fn heartbeat() -> std::time::Duration {
+    silence() / 6
+}
 /// The line `leech serve --stdio` prints first: `LEECH-HELLO <protocol> <version> <os> <arch>`.
 pub const HELLO: &str = "LEECH-HELLO";
 
@@ -166,6 +174,12 @@ pub enum Request {
     /// Ends a session for good: a host session stops, rather than waiting
     /// for the other end to come back.
     Bye,
+    /// Ends any other host session holding `key`, an opaque digest of the
+    /// machine, user and locations of a run, so that a run started again
+    /// replaces the one it interrupted. Nothing outside a host session.
+    Claim {
+        key: String,
+    },
     Apply {
         root: String,
         ops: Vec<Op>,

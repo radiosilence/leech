@@ -1,0 +1,1 @@
+- **Running an interrupted pull again ends the session it left.** A run now names itself to the host by a digest of the machine, user and both locations, and the host ends any other session with the same name, whichever way the data goes. Before, only a run receiving on the host replaced its predecessor, so a restarted pull left the old session waiting for a day.

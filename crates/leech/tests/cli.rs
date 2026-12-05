@@ -354,7 +354,7 @@ fn a_transfer_carries_on_when_the_control_connection_drops() {
 
 #[test]
 fn a_transfer_starts_again_when_the_host_session_is_gone() {
-    let t = tempfile::tempdir().unwrap();
+    let t = short_home();
     let home = t.path();
     let data = bytes(24_000_000, 9);
     let src = home.join("big.bin");
@@ -380,6 +380,25 @@ fn a_transfer_starts_again_when_the_host_session_is_gone() {
     assert!(out.status.success(), "{err}");
     assert!(err.contains("attempts"), "{err}");
     assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
+    // The killed session could not remove its files. Once they are old
+    // enough not to belong to a session still starting, the next session
+    // started removes them.
+    let left = session_files(home);
+    assert!(left.iter().any(|f| f.ends_with(".sock")), "{left:?}");
+    for f in &left {
+        let path = home.join(".cache/leech/sessions").join(f);
+        assert!(
+            Command::new("touch")
+                .args(["-t", "200001010000"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    run(leech(home).arg(&src).arg("reboot:again.bin"));
+    eventually("every session to stop", || host_sessions(home) == 0);
+    assert_eq!(session_files(home), Vec::<String>::new());
 }
 
 /// Session processes running on the fake host at `home`.
@@ -399,23 +418,156 @@ fn a_new_run_takes_over_from_a_session_left_waiting() {
     let data = bytes(24_000_000, 11);
     let src = home.join("big.bin");
     fs::write(&src, &data).unwrap();
-    let mut first = leech(home)
-        .args(["--limit", "8M"])
+    for (from, to, name) in [
+        (src.display().to_string(), "again:pushed.bin".to_string(), "pushed.bin"),
+        (
+            "again:big.bin".to_string(),
+            home.join("pulled.bin").display().to_string(),
+            "pulled.bin",
+        ),
+    ] {
+        let mut first = leech(home)
+            .args(["--limit", "8M"])
+            .arg(&from)
+            .arg(&to)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        eventually("the transfer to start", || {
+            home.join(format!(".{name}.leech.part")).exists()
+        });
+        // Gone without a word, as after ctrl-c or a crash: the host session
+        // waits for it.
+        first.kill().unwrap();
+        first.wait().unwrap();
+        eventually("the relay to go", || host_sessions(home) == 1);
+        run(leech(home).arg(&from).arg(&to));
+        assert_eq!(fs::read(home.join(name)).unwrap(), data);
+        eventually("every session to stop", || host_sessions(home) == 0);
+    }
+}
+
+/// A home whose session sockets fit in the cache directory, so that they
+/// are not shared with other tests in /tmp/leech-UID.
+fn short_home() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
+/// What the host sessions at `home` have left in their directory.
+fn session_files(home: &Path) -> Vec<String> {
+    fs::read_dir(home.join(".cache/leech/sessions"))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_stuck_control_connection_is_dropped_and_reconnected() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let data = bytes(24_000_000, 13);
+    let src = home.join("big.bin");
+    fs::write(&src, &data).unwrap();
+    let child = leech(home)
+        .env("LEECH_SILENCE", "3")
+        .args(["--limit", "3M"])
         .arg(&src)
-        .arg("again:got.bin")
+        .arg("stuck:got.bin")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     eventually("the transfer to start", || home.join(".got.bin.leech.part").exists());
-    // Gone without a word, as after ctrl-c or a crash: the host session
-    // waits for it.
-    first.kill().unwrap();
-    first.wait().unwrap();
-    eventually("the relay to go", || host_sessions(home) == 1);
-    run(leech(home).arg(&src).arg("again:got.bin"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // Stopped rather than killed, as an ssh waiting on a prompt or
+    // suspended would be: it neither carries anything nor exits.
+    let out = Command::new("pgrep")
+        .args(["-P", &child.id().to_string()])
+        .output()
+        .unwrap();
+    let mut stuck: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert!(!stuck.is_empty(), "no control connection to stop");
+    for p in stuck.clone() {
+        let out = Command::new("pgrep").args(["-P", &p]).output().unwrap();
+        stuck.extend(
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_string),
+        );
+    }
+    for p in &stuck {
+        let _ = Command::new("kill").args(["-STOP", p]).status();
+    }
+    let out = child.wait_with_output().unwrap();
+    for p in &stuck {
+        let _ = Command::new("kill").args(["-KILL", p]).status();
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("no word from the host"), "{err}");
+    assert!(err.contains("reconnected to stuck"), "{err}");
+    assert!(!err.contains("attempts"), "{err}");
+    assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
+}
+
+#[test]
+fn serve_sends_heartbeats() {
+    use std::io::BufRead;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leech"))
+        .args(["serve", "--stdio"])
+        .env("LEECH_SILENCE", "6")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.next().unwrap().unwrap().starts_with("LEECH-HELLO"));
+    let started = std::time::Instant::now();
+    assert_eq!(lines.next().unwrap().unwrap(), "{}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn a_session_stopped_by_a_signal_removes_its_files() {
+    let t = short_home();
+    let home = t.path();
+    let data = bytes(24_000_000, 17);
+    let src = home.join("big.bin");
+    fs::write(&src, &data).unwrap();
+    let child = leech(home)
+        .args(["--limit", "8M"])
+        .arg(&src)
+        .arg("term:got.bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually("the transfer to start", || home.join(".got.bin.leech.part").exists());
+    let bin = home.join(".cache/leech/bin");
+    let _ = Command::new("pkill")
+        .args([
+            "-TERM",
+            "-f",
+            &format!("{}/leech-.* serve --stdio --session", bin.display()),
+        ])
+        .status();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
     assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
     eventually("every session to stop", || host_sessions(home) == 0);
+    assert_eq!(session_files(home), Vec::<String>::new());
 }
 
 #[test]

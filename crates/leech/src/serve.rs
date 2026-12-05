@@ -2,7 +2,9 @@
 //! protocol on stdin and stdout.
 //!
 //! Plain, it stops whatever it was doing when stdin closes, or stays silent
-//! for [`SILENCE`] (the other end sends a heartbeat more often than that).
+//! for [`silence`] (the other end sends a heartbeat more often than that).
+//! It sends heartbeats of its own, so the other end can tell a live
+//! connection from a stuck one.
 //!
 //! With `--session ID` (Unix), the work happens in a session process
 //! detached from SSH, reached over a socket in the cache directory (or
@@ -10,7 +12,8 @@
 //! what SSH runs only relays stdio to it. When the connection drops, only
 //! the relay ends: the session keeps its transfer going, peers reconnect to
 //! it as they can, and the other end attaches again with `--attach` when it
-//! is back, however long that takes up to [`LINGER`]. `Bye` ends a session.
+//! is back, however long that takes up to [`LINGER`]. `Bye` ends a session,
+//! as does SIGTERM, SIGHUP or SIGINT; either way it removes its files.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +21,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::proto::{ClientMsg, HELLO, PROTOCOL, Request, SILENCE, ServerMsg};
+use crate::proto::{ClientMsg, HELLO, PROTOCOL, Request, ServerMsg, heartbeat, silence};
 use crate::worker::Worker;
 
 /// How long a session waits for the other end to come back before it
@@ -45,10 +48,6 @@ fn secs_from_env(name: &str, default: Duration) -> Duration {
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(default, Duration::from_secs)
-}
-
-fn silence() -> Duration {
-    secs_from_env("LEECH_SERVE_SILENCE", SILENCE)
 }
 
 fn unlink_self() {
@@ -120,6 +119,18 @@ pub async fn stdio(unlink: bool) -> anyhow::Result<()> {
                     event: Some(e),
                     ..ServerMsg::default()
                 });
+            }
+        });
+    }
+    {
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(heartbeat());
+            loop {
+                tick.tick().await;
+                if out_tx.send(ServerMsg::default()).is_err() {
+                    break;
+                }
             }
         });
     }
@@ -219,6 +230,7 @@ mod session {
             }
             return relay(s);
         }
+        sweep(&dir);
         if attach {
             println!("LEECH-NOSESSION");
             return Ok(());
@@ -230,6 +242,39 @@ mod session {
             unlink_self();
         }
         relay(UnixStream::connect(&sock).context("reaching the session just started")?)
+    }
+
+    /// The files a session keeps beside its socket.
+    const FILES: [&str; 4] = ["sock", "log", "root", "key"];
+
+    fn remove_files(dir: &Path, id: &str) {
+        for ext in FILES {
+            let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}")));
+        }
+    }
+
+    /// Removes the files of sessions that ended without doing so themselves,
+    /// killed outright or by a reboot: their sockets refuse connections. A
+    /// socket less than a minute old is left, in case its session is still
+    /// starting.
+    fn sweep(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(60)));
+            if path.extension().is_some_and(|x| x == "sock")
+                && old
+                && UnixStream::connect(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+            {
+                remove_files(dir, id);
+            }
+        }
     }
 
     /// Forks off the session process, detached from SSH, serving on
@@ -253,9 +298,7 @@ mod session {
                         1
                     }
                 };
-                for ext in ["sock", "log", "root"] {
-                    let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}")));
-                }
+                remove_files(dir, id);
                 unsafe { libc::_exit(code) };
             }
             pid => {
@@ -342,10 +385,19 @@ mod session {
             let d = self.clone();
             tokio::spawn(async move {
                 if let Request::Receive { root, .. } = &msg.req {
-                    let (dir, id, root) = (d.dir.clone(), d.id.clone(), root.clone());
-                    let _ = tokio::task::spawn_blocking(move || claim(&dir, &id, &root)).await;
+                    let root = crate::worker::expand(root);
+                    let root = root.canonicalize().unwrap_or(root).display().to_string();
+                    let (dir, id) = (d.dir.clone(), d.id.clone());
+                    let _ = tokio::task::spawn_blocking(move || claim(&dir, &id, "root", &root)).await;
                 }
-                let reply = answer(msg.id, d.worker.handle(msg.req).await);
+                let reply = match msg.req {
+                    Request::Claim { key } => {
+                        let (dir, id) = (d.dir.clone(), d.id.clone());
+                        let _ = tokio::task::spawn_blocking(move || claim(&dir, &id, "key", &key)).await;
+                        answer(msg.id, Ok(serde_json::Value::Null))
+                    }
+                    req => answer(msg.id, d.worker.handle(req).await),
+                };
                 {
                     let mut replies = d.replies.lock().unwrap();
                     replies.insert(msg.id, Some(reply.clone()));
@@ -368,6 +420,17 @@ mod session {
             });
             let d = self.clone();
             tokio::spawn(async move {
+                let mut tick = tokio::time::interval(heartbeat());
+                loop {
+                    tick.tick().await;
+                    match &*d.current.lock().unwrap() {
+                        Some((n, tx)) if *n == number && tx.send(ServerMsg::default()).is_ok() => {}
+                        _ => break,
+                    }
+                }
+            });
+            let d = self.clone();
+            tokio::spawn(async move {
                 let mut lines = BufReader::new(read).lines();
                 while let Ok(Ok(Some(line))) = tokio::time::timeout(silence, lines.next_line()).await {
                     if !line.trim().is_empty() {
@@ -384,13 +447,13 @@ mod session {
         }
     }
 
-    /// Records that this session receives into `root`, first ending any
-    /// other session receiving there: one left waiting by a run that was
-    /// interrupted, say. Two sessions writing the same part files would
-    /// spoil each other's work; the newest run wins.
-    fn claim(dir: &Path, id: &str, root: &str) {
-        let root = crate::worker::expand(root);
-        let root = root.canonicalize().unwrap_or(root).display().to_string();
+    /// Records `value` as this session's `kind` (`root`, where it receives;
+    /// `key`, which run it is), first ending any other session with the
+    /// same: one left waiting by a run that was interrupted, say. Two
+    /// sessions writing the same part files would spoil each other's work,
+    /// and one serving a run that has been started again is waiting for
+    /// nobody; the newest wins.
+    fn claim(dir: &Path, id: &str, kind: &str, value: &str) {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries.flatten() {
                 let path = e.path();
@@ -398,8 +461,8 @@ mod session {
                     continue;
                 };
                 if other == id
-                    || path.extension().is_none_or(|x| x != "root")
-                    || std::fs::read_to_string(&path).ok().as_deref() != Some(root.as_str())
+                    || path.extension().is_none_or(|x| x != kind)
+                    || std::fs::read_to_string(&path).ok().as_deref() != Some(value)
                 {
                     continue;
                 }
@@ -412,7 +475,7 @@ mod session {
                 let _ = std::fs::remove_file(&path);
             }
         }
-        let _ = std::fs::write(dir.join(format!("{id}.root")), root);
+        let _ = std::fs::write(dir.join(format!("{id}.{kind}")), value);
     }
 
     async fn daemon(
@@ -445,6 +508,10 @@ mod session {
                 }
             });
         }
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        let mut int = signal(SignalKind::interrupt())?;
         let mut attached = d.attached.subscribe();
         let mut number = 0;
         loop {
@@ -460,6 +527,9 @@ mod session {
                     break;
                 }
                 _ = attached.changed() => {}
+                _ = term.recv() => break,
+                _ = hup.recv() => break,
+                _ = int.recv() => break,
                 _ = d.bye.cancelled() => {
                     // Let the answer to Bye go out.
                     tokio::time::sleep(Duration::from_millis(100)).await;

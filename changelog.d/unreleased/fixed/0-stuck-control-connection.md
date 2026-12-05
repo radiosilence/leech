@@ -1,0 +1,1 @@
+- **A stuck SSH connection is replaced.** The host now sends heartbeats on the control channel as well, and this end reconnects after 90 seconds without a word from it, rather than waiting on an SSH that neither carries anything nor exits (blocked on a prompt, or suspended). The protocol is now `leech/4`, so hosts are sent the matching binary.

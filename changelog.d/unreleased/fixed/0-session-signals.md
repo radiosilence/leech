@@ -1,0 +1,1 @@
+- **Host sessions clean up after signals.** A session stopped by SIGTERM, SIGHUP or SIGINT removes its socket and log, as one ending normally does, and starting a session removes the files of any that were killed outright.

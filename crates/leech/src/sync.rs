@@ -280,6 +280,7 @@ async fn open(
     opts: &Options,
     events: &mpsc::UnboundedSender<(Side, Event)>,
     report: &Reporter,
+    key: &str,
 ) -> anyhow::Result<Endpoint> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let forward = events.clone();
@@ -302,9 +303,43 @@ async fn open(
             let session: String = (0..16)
                 .map(|_| char::from_digit(rand::random_range(0..16), 16).unwrap_or('0'))
                 .collect();
-            Ok(Endpoint::Remote(ssh.connect(tx, note, Some(session)).await?))
+            let remote = Endpoint::Remote(ssh.connect(tx, note, Some(session)).await?);
+            remote.call(Request::Claim { key: key.to_string() }).await?;
+            Ok(remote)
         }
     }
+}
+
+/// Names a run, the same each time it is started again on this machine: a
+/// digest of the machine, the user and both locations, so the host learns
+/// nothing from it.
+fn run_key(src: &Location, dst: &Location) -> String {
+    use sha2::{Digest, Sha256};
+    let place = |l: &Location| match l {
+        Location::Local(p) => std::path::absolute(p).map_or_else(|_| p.clone(), |p| p.display().to_string()),
+        Location::Remote { host, path } => format!("{host}:{path}"),
+    };
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let digest = Sha256::digest(format!("{}\0{user}\0{}\0{}", machine(), place(src), place(dst)));
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn machine() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is as long as the length passed.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+#[cfg(not(unix))]
+fn machine() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
 }
 
 /// When data last moved, for the stall watchdog.
@@ -422,9 +457,10 @@ async fn once(
         phase: Phase::Connecting,
     });
     let (events, rx) = mpsc::unbounded_channel();
+    let key = run_key(src, dst);
     let (s, d) = tokio::try_join!(
-        open(src, Side::Src, opts, &events, report),
-        open(dst, Side::Dst, opts, &events, report)
+        open(src, Side::Src, opts, &events, report, &key),
+        open(dst, Side::Dst, opts, &events, report, &key)
     )?;
     let (s, d) = (Arc::new(s), Arc::new(d));
     let live = Arc::new(Liveness::new());

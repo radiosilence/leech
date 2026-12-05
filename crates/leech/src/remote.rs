@@ -315,7 +315,7 @@ impl Ssh {
             // there: `leech serve` gives up on a silent control channel.
             let (writer, closed) = (writer.clone(), inner.closed.clone());
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(crate::proto::HEARTBEAT);
+                let mut tick = tokio::time::interval(crate::proto::heartbeat());
                 loop {
                     tokio::select! {
                         _ = closed.cancelled() => break,
@@ -370,15 +370,24 @@ struct Supervisor {
 }
 
 /// Reads what the host sends; when the connection drops in a session,
-/// reconnects and sends again what is waiting for an answer.
+/// reconnects and sends again what is waiting for an answer. A connection
+/// the host has said nothing on for [`crate::proto::silence`] counts as
+/// dropped, its ssh killed: the host sends heartbeats, so that is an ssh
+/// that is stuck rather than a host that is busy.
 async fn supervise(mut s: Supervisor) {
+    let silence = crate::proto::silence();
     loop {
         let mut line = String::new();
+        let mut silent = false;
         loop {
             line.clear();
-            match s.stdout.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+            match tokio::time::timeout(silence, s.stdout.read_line(&mut line)).await {
+                Ok(Ok(0) | Err(_)) => break,
+                Ok(Ok(_)) => {}
+                Err(_) => {
+                    silent = true;
+                    break;
+                }
             }
             let Ok(msg) = serde_json::from_str::<ServerMsg>(&line) else {
                 continue;
@@ -398,13 +407,16 @@ async fn supervise(mut s: Supervisor) {
         }
         // Give stderr a moment to say why.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let why = s
-            .stderr
-            .lock()
-            .unwrap()
-            .back()
-            .cloned()
-            .unwrap_or_else(|| "the connection closed".into());
+        let why = if silent {
+            format!("no word from the host for {}s", silence.as_secs())
+        } else {
+            s.stderr
+                .lock()
+                .unwrap()
+                .back()
+                .cloned()
+                .unwrap_or_else(|| "the connection closed".into())
+        };
         s.writer.lock().await.take();
         s.child.lock().unwrap().take();
         let Some(id) = s.session.clone().filter(|_| !s.inner.closing.is_cancelled()) else {
