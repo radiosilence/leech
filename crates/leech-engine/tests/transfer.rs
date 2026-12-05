@@ -184,12 +184,12 @@ async fn pinned_tls_transfer_and_wrong_pin() {
     .unwrap();
     let l = leech(&receiver, &info, private_receiver);
     l.torrent.add_peers([addr_of(&seeder)]);
-    complete(&l.torrent, Duration::from_secs(30)).await;
-    assert!(*l.storage.0.read().unwrap() == data);
     let p = &peers_of(&l.torrent).await[0];
     assert_eq!((p.via, p.tls), (Via::Direct, true));
     let p = &peers_of(&seeding).await[0];
     assert_eq!((p.via, p.tls), (Via::Incoming, true));
+    complete(&l.torrent, Duration::from_secs(30)).await;
+    assert!(*l.storage.0.read().unwrap() == data);
 
     // A client pinned to some other certificate never gets in.
     let stranger = Identity::generate().unwrap();

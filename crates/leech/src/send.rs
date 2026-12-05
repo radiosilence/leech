@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::hashcache::HashCache;
 use crate::net;
-use crate::proto::{BuildReply, Entry, Event, Net, Started};
+use crate::proto::{BuildReply, Entry, Event, Net, PeerProgress, Started};
 
 pub struct Prepared {
     pub info: Arc<Info>,
@@ -209,6 +209,7 @@ pub async fn seed(
     net: &Net,
     tls: Option<&Pinned>,
     limit: Option<u64>,
+    peers: bool,
     events: mpsc::UnboundedSender<Event>,
 ) -> anyhow::Result<(Sending, Started)> {
     let setup = net::session(net, tls).await?;
@@ -228,9 +229,25 @@ pub async fn seed(
     if let Some((peer, _)) = setup.dial {
         torrent.add_peers([peer]);
     }
+    let watched = torrent.clone();
     tokio::spawn(async move {
         let mut reported = std::collections::HashSet::new();
-        while let Some(e) = rx.recv().await {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            let e = tokio::select! {
+                e = rx.recv() => match e {
+                    Some(e) => e,
+                    None => return,
+                },
+                _ = tick.tick(), if peers => {
+                    let s = watched.stats();
+                    let _ = events.send(Event::Peers {
+                        connections: s.peers.len() as u32,
+                        peers: PeerProgress::list(&s.peers),
+                    });
+                    continue;
+                }
+            };
             let event = match e {
                 TorrentEvent::StorageError { piece, error, .. } if reported.insert(piece) => {
                     Event::Unreadable { piece, error }

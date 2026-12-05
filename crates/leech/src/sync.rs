@@ -414,16 +414,26 @@ async fn pump(
     tally: Arc<Mutex<Tally>>,
     report: Reporter,
 ) {
-    while let Some((side, event)) = rx.recv().await {
-        match &event {
+    // The sender's connections, when it is this end and reports them.
+    let mut sender_peers = None;
+    while let Some((side, mut event)) = rx.recv().await {
+        match &mut event {
+            Event::Peers { connections, peers } => {
+                sender_peers = Some((*connections, std::mem::take(peers)));
+                continue;
+            }
             Event::Progress(s) if side == Side::Dst => {
                 live.saw(s.downloaded);
                 tally.lock().unwrap().downloaded = s.downloaded;
+                if let Some((connections, peers)) = &sender_peers {
+                    s.connections = *connections;
+                    s.peers = peers.clone();
+                }
             }
             Event::FileDone { size, .. } if side == Side::Dst => {
                 let mut t = tally.lock().unwrap();
                 t.files += 1;
-                t.bytes += size;
+                t.bytes += *size;
             }
             Event::ConnectFailed { error, .. } => {
                 live.state.lock().unwrap().last_error = Some(error.clone());
@@ -891,6 +901,7 @@ impl Copy<'_> {
                         },
                         tls: None,
                         limit: self.opts.limit,
+                        peers: false,
                     })
                     .await?;
             }
@@ -901,6 +912,7 @@ impl Copy<'_> {
                             net: listen(*tunnel),
                             tls: tls(dh),
                             limit: self.opts.limit,
+                            peers: false,
                         })
                         .await?,
                 )?;
@@ -924,6 +936,9 @@ impl Copy<'_> {
                         },
                         tls: tls(dh),
                         limit: self.opts.limit,
+                        // A push: show this end's connections rather than
+                        // the receiver's view of them.
+                        peers: true,
                     })
                     .await?;
             }

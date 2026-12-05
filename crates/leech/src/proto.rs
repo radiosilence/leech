@@ -149,6 +149,10 @@ pub enum Request {
         /// Bytes a second to hold the transfer to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
+        /// Send [`Event::Peers`] while serving, for showing this end's
+        /// connections when the receiver's progress comes from elsewhere.
+        #[serde(default)]
+        peers: bool,
     },
     /// Fetches the torrent `info` (base64) into `root`, the i-th file of the
     /// torrent (padding aside) going to `files[i]`.
@@ -341,6 +345,12 @@ pub struct PeerProgress {
     pub choked: bool,
     /// We want something the peer has.
     pub interested: bool,
+    /// We are not sending to the peer.
+    #[serde(default)]
+    pub choking: bool,
+    /// The peer wants something we have.
+    #[serde(default)]
+    pub peer_interested: bool,
     /// Requests waiting on the peer.
     pub outstanding: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +375,8 @@ impl PeerProgress {
                 uploaded: p.uploaded,
                 choked: p.peer_choking,
                 interested: p.am_interested,
+                choking: p.am_choking,
+                peer_interested: p.peer_interested,
                 outstanding: p.outstanding,
                 client: p.client.clone(),
             })
@@ -373,7 +385,7 @@ impl PeerProgress {
 
     /// What the connection is doing, in a word or two.
     pub fn state(&self) -> &'static str {
-        if self.rate_down > 0 || self.outstanding > 0 {
+        if self.rate_down > 0 {
             "receiving"
         } else if self.rate_up > 0 {
             "sending"
@@ -381,6 +393,8 @@ impl PeerProgress {
             "choked"
         } else if self.interested {
             "waiting"
+        } else if self.peer_interested && self.choking {
+            "queued"
         } else {
             "idle"
         }
@@ -423,6 +437,11 @@ pub enum Event {
     Warning {
         message: String,
     },
+    /// The sender's connections, when `seed` asked for them.
+    Peers {
+        connections: u32,
+        peers: Vec<PeerProgress>,
+    },
 }
 
 #[cfg(test)]
@@ -453,17 +472,23 @@ mod tests {
             uploaded: 0,
             choked: true,
             interested: true,
+            choking: true,
+            peer_interested: false,
             outstanding: 0,
             client: None,
         };
         assert_eq!(p.state(), "choked");
         p.choked = false;
+        // Requests out but nothing arriving yet.
+        p.outstanding = 3;
         assert_eq!(p.state(), "waiting");
         p.interested = false;
         assert_eq!(p.state(), "idle");
+        p.peer_interested = true;
+        assert_eq!(p.state(), "queued");
         p.rate_up = 1;
         assert_eq!(p.state(), "sending");
-        p.outstanding = 1;
+        p.rate_down = 1;
         assert_eq!(p.state(), "receiving");
     }
 

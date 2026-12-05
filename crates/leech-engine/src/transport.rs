@@ -195,8 +195,6 @@ pub struct Link {
     pub tls: bool,
 }
 
-type Connecting<'a> = Pin<Box<dyn Future<Output = io::Result<(PeerStream, Link)>> + Send + 'a>>;
-
 #[derive(Clone)]
 pub struct Connector {
     pub route: Route,
@@ -229,31 +227,29 @@ impl Connector {
 
     /// Connects over `route`, TLS included, so a fallback also covers a path
     /// that lets TCP through but nothing after it.
-    fn via<'a>(&'a self, route: &'a Route, addr: &'a PeerAddr) -> Connecting<'a> {
-        Box::pin(async move {
-            if let Route::Fallback { first, patience, then } = route {
-                return match tokio::time::timeout(*patience, self.via(first, addr)).await {
-                    Ok(Ok(s)) => Ok(s),
-                    _ => self.via(then, addr).await,
-                };
-            }
-            let raw = raw(route, addr).await?;
-            let via = match route {
-                Route::Proxy(Proxy::Socks5 { .. }) => Via::Socks5,
-                Route::Proxy(Proxy::Http { .. }) => Via::Http,
-                Route::Command(_) => Via::Command,
-                Route::Direct | Route::Fallback { .. } => Via::Direct,
+    async fn via(&self, route: &Route, addr: &PeerAddr) -> io::Result<(PeerStream, Link)> {
+        if let Route::Fallback { first, patience, then } = route {
+            return match tokio::time::timeout(*patience, Box::pin(self.via(first, addr))).await {
+                Ok(Ok(s)) => Ok(s),
+                _ => Box::pin(self.via(then, addr)).await,
             };
-            match &self.tls {
-                None => Ok((raw, Link { via, tls: false })),
-                Some(cfg) => {
-                    let s = tokio_rustls::TlsConnector::from(cfg.clone())
-                        .connect(Pinned::server_name(), raw)
-                        .await?;
-                    Ok((Box::new(s) as PeerStream, Link { via, tls: true }))
-                }
+        }
+        let raw = raw(route, addr).await?;
+        let via = match route {
+            Route::Proxy(Proxy::Socks5 { .. }) => Via::Socks5,
+            Route::Proxy(Proxy::Http { .. }) => Via::Http,
+            Route::Command(_) => Via::Command,
+            Route::Direct | Route::Fallback { .. } => Via::Direct,
+        };
+        match &self.tls {
+            None => Ok((raw, Link { via, tls: false })),
+            Some(cfg) => {
+                let s = tokio_rustls::TlsConnector::from(cfg.clone())
+                    .connect(Pinned::server_name(), raw)
+                    .await?;
+                Ok((Box::new(s) as PeerStream, Link { via, tls: true }))
             }
-        })
+        }
     }
 }
 

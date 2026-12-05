@@ -325,7 +325,7 @@ impl View {
                 }
                 Event::ConnectFailed { addr, error } => self.waiting = Some(format!("{addr}: {error}")),
                 Event::Warning { message } => self.warn(&message),
-                Event::Unreadable { .. } => {}
+                Event::Unreadable { .. } | Event::Peers { .. } => {}
             },
             Report::Note { message } => {
                 if self.style != Style::Quiet {
@@ -477,7 +477,11 @@ impl View {
     }
 
     fn draw_tty(&mut self) {
-        let (width, rows) = terminal::size().map_or((80, 24), |(w, h)| (w as usize, h as usize));
+        // Some terminals report a size of zero; take that as unknown.
+        let (width, rows) = match terminal::size() {
+            Ok((w, h)) if w > 0 && h > 0 => (w as usize, h as usize),
+            _ => (80, 24),
+        };
         let width = width.max(30) - 1;
         let mut err = std::io::stderr().lock();
         if self.drawn > 0 {
@@ -573,6 +577,8 @@ mod tests {
                     uploaded: 0,
                     choked: false,
                     interested: true,
+                    choking: false,
+                    peer_interested: false,
                     outstanding: 3,
                     client: None,
                 })

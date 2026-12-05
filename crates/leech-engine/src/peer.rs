@@ -274,11 +274,6 @@ impl Conn {
         self.send(if choke { Message::Choke } else { Message::Unchoke })
     }
 
-    fn set_peer_choking(&mut self, choking: bool) {
-        self.peer_choking = choking;
-        self.counters.peer_choking.store(choking, Ordering::Relaxed);
-    }
-
     fn set_interested(&mut self, interested: bool) -> io::Result<()> {
         self.am_interested = interested;
         self.counters.am_interested.store(interested, Ordering::Relaxed);
@@ -333,11 +328,14 @@ impl Conn {
         match msg {
             Message::KeepAlive | Message::Suggest(_) | Message::AllowedFast(_) | Message::Port(_) => {}
             Message::Unknown { .. } => {}
-            Message::Choke => {
-                self.set_peer_choking(true);
-                self.release_all();
+            Message::Choke | Message::Unchoke => {
+                let choking = matches!(msg, Message::Choke);
+                self.peer_choking = choking;
+                self.counters.peer_choking.store(choking, Ordering::Relaxed);
+                if choking {
+                    self.release_all();
+                }
             }
-            Message::Unchoke => self.set_peer_choking(false),
             Message::Interested | Message::NotInterested => {
                 let interested = matches!(msg, Message::Interested);
                 let unchoke_now = {
