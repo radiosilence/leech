@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.7
+
+### Fixed
+
+- **Running an interrupted pull again ends the session it left.** A run now names itself to the host by a digest of the machine, user and both locations, and the host ends any other session with the same name, whichever way the data goes. Before, only a run receiving on the host replaced its predecessor, so a restarted pull left the old session waiting for a day. A run still going when its session is taken over this way now stops with an error instead of starting again, so the same copy run twice at once no longer has the two take turns.
+- **Host sessions clean up after signals.** A session stopped by SIGTERM, SIGHUP or SIGINT removes its socket and log, as one ending normally does, and starting a session removes the files of any that were killed outright.
+- **A stuck SSH connection is replaced.** The host now sends heartbeats on the control channel as well, and this end reconnects after 90 seconds without a word from it, rather than waiting on an SSH that neither carries anything nor exits (blocked on a prompt, or suspended). The protocol is now `leech/4`, so hosts are sent the matching binary.
+
 ## 0.0.6
 
 ### Added
