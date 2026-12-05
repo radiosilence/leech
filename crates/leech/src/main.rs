@@ -4,6 +4,7 @@
 
 mod checklist;
 mod complete;
+mod edges;
 mod filter;
 mod hashcache;
 mod install;

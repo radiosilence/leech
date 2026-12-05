@@ -66,13 +66,15 @@ impl Filter {
     }
 
     /// Whether `path` (relative to the transfer root) of kind `kind` is left
-    /// out. leech's own part files and pick records always are.
+    /// out. leech's own part files always are, and so are the records and
+    /// edge stores a picked `get` keeps (`.NAME.INFOHASH.leech-pick` and
+    /// `.NAME.INFOHASH.leech-edges`), wherever they are.
     pub fn excludes(&self, path: &RelPath, kind: Kind) -> bool {
         let Some(name) = path.file_name() else {
             return false;
         };
         if name.starts_with('.')
-            && (name.ends_with(PART_SUFFIX) || crate::recv::is_edges_name(name))
+            && (name.ends_with(PART_SUFFIX) || crate::edges::is_kept_name(name))
             && kind == Kind::File
         {
             return true;

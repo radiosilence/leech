@@ -153,7 +153,7 @@ impl Checklist {
         let rows = height.saturating_sub(3).max(1);
         self.scroll(rows);
         queue!(out, cursor::MoveTo(0, 0), terminal::Clear(terminal::ClearType::All))?;
-        let head = "pick files   space: tick   a: all   enter: copy   q: cancel";
+        let head = "pick files   space: tick   a: all   enter: confirm   q: cancel";
         write!(out, "{}\r\n", crate::ui::fit(head, width).bold())?;
         for (here, line) in self.lines(rows) {
             let line = crate::ui::fit(&line, width);

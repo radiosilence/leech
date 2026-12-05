@@ -199,13 +199,14 @@ fn pick_copies_only_the_matches() {
         .arg("box:picked"));
     assert_eq!(files(&home.join("picked")), ["big.bin", "sub/mid.bin"]);
 
-    // From the host, a directory pattern taking what is below it.
+    // From the host, whose listing is narrowed here: a directory pattern
+    // takes what is below it.
+    run(leech(&home).arg(format!("{}/", src.display())).arg("box:full"));
     let back = t.path().join("back");
     run(leech(&home)
         .args(["--pick", "deep/", "--pick", "f1.txt"])
-        .arg(format!("{}/", src.display()))
-        .arg("box:pulled"));
-    run(leech(&home).arg("box:pulled/").arg(&back));
+        .arg("box:full/")
+        .arg(&back));
     assert_eq!(files(&back), ["sub/deep/small.txt", "sub/f1.txt"]);
 
     // --delete removes stale matches and nothing outside the pick.
@@ -809,9 +810,12 @@ fn shares_and_gets_a_public_torrent() {
     // Only the picked files' pieces are fetched; the part files holding the
     // edges of the files left out are removed.
     let picked = t.path().join("picked");
-    // A part file of a file left out, there before the pick, is kept.
+    let hash = magnet["magnet:?xt=urn:btih:".len()..].split('&').next().unwrap();
+    // A part file of a file left out, there before the pick, is left as it
+    // was; an edge store an interrupted pick left is used and removed.
     fs::create_dir_all(picked.join("src/sub")).unwrap();
     fs::write(picked.join("src/sub/.f0.txt.leech.part"), "x").unwrap();
+    fs::write(picked.join(format!(".src.{hash}.leech-edges")), bytes(100_000, 9)).unwrap();
     run(leech(t.path())
         .args(["get", "--no-dht", "--pick", "sub/f1*.txt", "--pick", "/big.bin"])
         .arg(&torrent)
@@ -822,12 +826,12 @@ fn shares_and_gets_a_public_torrent() {
     want.push("src/sub/f1.txt".into());
     want.sort();
     let mut kept = want.clone();
-    let hash = magnet["magnet:?xt=urn:btih:".len()..].split('&').next().unwrap();
     kept.insert(0, format!(".src.{hash}.leech-pick"));
     kept.push("src/sub/.f0.txt.leech.part".into());
     kept.sort();
     assert_eq!(files(&picked), kept);
-    // The directory made only for a neighbour's part file is gone too.
+    assert_eq!(fs::read(picked.join("src/sub/.f0.txt.leech.part")).unwrap(), b"x");
+    // Files left out get no directories of their own.
     assert!(!picked.join("src/sub/deep").exists());
     for f in &want {
         assert_eq!(

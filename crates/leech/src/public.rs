@@ -388,7 +388,7 @@ fn destinations(info: &Info) -> anyhow::Result<Vec<RecvFile>> {
     info.validate_paths()?;
     // Such a name is where a picked fetch of another torrent keeps its record.
     anyhow::ensure!(
-        !recv::is_edges_name(&info.name),
+        !crate::edges::is_kept_name(&info.name),
         "the torrent's name {:?} is reserved",
         info.name
     );
