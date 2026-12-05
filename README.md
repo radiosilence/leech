@@ -166,6 +166,8 @@ leech ls box:backup      # list a directory, here or on a host
 
 leech fills this link with a single connection. An earlier run on the same path took 18.6 s; it could not be reproduced and was most likely the link at the time, which is why a measurement here is always set against plain TCP on the same path in the same session.
 
+Each connection sizes what it keeps in flight from what it measures. The receiver keeps at least three seconds of its smoothed rate in requests, as earlier versions did, and more when four times its delivery rate × its shortest round trip calls for it. That happens in a connection's first round trips, before a rate has been timed, and on long round trips. The shortest round trip is measured again every few seconds, so a path that becomes slower is followed. The sender reads ahead for its peer in the same way, by its typical read latency.
+
 ## How it works
 
 1. Both sides are opened: a worker in this process for a local path, `ssh host sh` running a one-line script that starts a host session (`leech serve --stdio --session ID`) for a remote one, detached from SSH, and relays to it. The two then exchange JSON lines.

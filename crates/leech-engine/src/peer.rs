@@ -44,6 +44,13 @@ const MAX_BLOCK: u32 = 128 * 1024;
 /// trip call for (see [`Window`]), and all there are before either is
 /// measured.
 const MIN_QUEUE: usize = 16;
+/// The request queue never falls below this many seconds of the smoothed
+/// rate, nor below `INITIAL_QUEUE`: the fixed sizing of earlier versions,
+/// which fills paths of tens of milliseconds once the rate is known. The
+/// measured window raises the queue above it at the start of a connection,
+/// before a rate has been timed, and on round trips too long for it.
+const QUEUE_SECONDS: f64 = 3.0;
+const INITIAL_QUEUE: usize = 64;
 /// Requests another connection has held this long are asked for here too.
 const STALE_AFTER: Duration = Duration::from_secs(15);
 /// Keepalive interval. Short, so NAT and proxy state on the path survives.
@@ -679,12 +686,14 @@ impl Conn {
     }
 
     /// Requests to keep outstanding: the connection's measured rate × round
-    /// trip with headroom, within what the peer said it queues.
+    /// trip with headroom, or the fixed sizing if that is more, within what
+    /// the peer said it queues.
     fn queue_target(&self, now: Instant) -> usize {
         let peer_max = self.peer_ext.reqq.map_or(250, |r| r as usize).clamp(1, MAX_QUEUED);
         let block = BLOCK as u64;
-        let bytes = self.recv.target(now, MIN_QUEUE as u64 * block, peer_max as u64 * block);
-        ((bytes / block) as usize).clamp(1, peer_max)
+        let measured = self.recv.target(now, MIN_QUEUE as u64 * block, peer_max as u64 * block) / block;
+        let fixed = ((self.rate_down * QUEUE_SECONDS / BLOCK as f64) as usize).max(INITIAL_QUEUE);
+        (measured as usize).max(fixed).clamp(1, peer_max)
     }
 
     fn fill_requests(&mut self) -> io::Result<()> {
@@ -713,10 +722,13 @@ impl Conn {
             };
             picker.pick(self.id, &p.bits, want, now, STALE_AFTER, &mut picked);
         }
-        // While probing, the window is at its floor, so these have little
-        // ahead of them and their latency measures the path.
-        let clean = self.recv.probing(now);
+        // A request sent while probing with little ahead of it measures the
+        // path. While the fixed sizing holds the queue above that, the probe
+        // does not complete, and need not: the measured window is then the
+        // smaller of the two.
+        let probing = self.recv.probing(now);
         for &b in &picked {
+            let clean = probing && self.outstanding.len() < MIN_QUEUE;
             self.outstanding.insert(b, (now, clean));
             self.send(Message::Request(b))?;
         }

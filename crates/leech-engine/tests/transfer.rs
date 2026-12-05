@@ -551,6 +551,16 @@ async fn start_relayed(link: &Link, len: usize) -> (Session, Session, Leech, Vec
 async fn relayed_transfer(link: &Link, len: usize) -> f64 {
     let start = std::time::Instant::now();
     let (_seeder, _receiver, l, data) = start_relayed(link, len).await;
+    if std::env::var_os("LEECH_RAMP").is_some() {
+        // Megabytes received by each tenth of a second of the first second.
+        let t = l.torrent.clone();
+        let mut ramp = Vec::new();
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ramp.push(format!("{:.0}", t.stats().downloaded as f64 / 1e6));
+        }
+        println!("ramp (MB at 0.1 s steps): {}", ramp.join(" "));
+    }
     complete(&l.torrent, Duration::from_secs(120)).await;
     let rate = len as f64 / start.elapsed().as_secs_f64();
     assert!(*l.storage.0.read().unwrap() == data);
