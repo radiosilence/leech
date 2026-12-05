@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.5
+
+### Added
+
+- **`--watch`.** `-w` keeps watching a local source after copying it and copies again whenever it changes, until interrupted; with `--delete`, removals follow. Bursts of changes are taken together, and changes to excluded paths are ignored.
+
+### Changed
+
+- **Retries until interrupted.** A dropped connection or stall is retried for as long as leech runs, waiting up to 30 seconds between attempts, instead of giving up after five, so a host that is away for days is picked up again when it returns. `--retries N` still caps it, now counting only attempts in a row that moved no data.
+
 ## 0.0.4
 
 ### Fixed
