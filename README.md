@@ -156,14 +156,15 @@ leech ls box:backup      # list a directory, here or on a host
 
 ## Measured speed
 
-One measurement, to show where leech stands against the link rather than to rank it: 1 GB of random data between two Linux hosts joined by Tailscale on a direct path (16 ms round trip), leech 0.0.7.
+1 GB of random data between two Linux hosts joined by Tailscale on a direct path (16 ms round trip), one connection (`leech share` on one host, `leech get --peer` on the other, no TLS), with runs of each kind interleaved:
 
-| Transfer | Time | Throughput |
-| --- | --- | --- |
-| Plain TCP, one stream (`nc`) | 9.7 s | 103 MB/s |
-| `leech share` and `leech get --peer`, one connection, no TLS | 18.6 s | 54 MB/s (peaks of 75 MB/s) |
+| Transfer | Time |
+| --- | --- |
+| Plain TCP, one stream (`nc`) | 9.6 to 10.1 s (about 100 MB/s) |
+| leech 0.0.7 | 10.2 s |
+| leech 0.0.8 | 10.0 to 10.1 s |
 
-A single connection reaches about half of what the link carries, and its rate swings between 23 and 75 MB/s. That points at how many requests a connection keeps in flight rather than at the link or the CPU. Copies between machines open four connections by default (`--connections`), which spreads the same limit; they were not measured here, because the two hosts had no SSH access to each other (#16 follows this up).
+leech fills this link with a single connection. An earlier run on the same path took 18.6 s; it could not be reproduced and was most likely the link at the time, which is why a measurement here is always set against plain TCP on the same path in the same session.
 
 ## How it works
 
