@@ -1,0 +1,1 @@
+- **Retries until interrupted.** A dropped connection or stall is retried for as long as leech runs, waiting up to 30 seconds between attempts, instead of giving up after five, so a host that is away for days is picked up again when it returns. `--retries N` still caps it, now counting only attempts in a row that moved no data.

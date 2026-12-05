@@ -267,11 +267,14 @@ impl View {
                 error,
                 wait,
             } => {
-                let left = retries - attempt + 1;
-                self.warn(&format!(
-                    "{error}; trying again in {wait}s ({left} {} left)",
-                    if left == 1 { "try" } else { "tries" }
-                ));
+                let left = match retries {
+                    Some(n) => {
+                        let left = n.saturating_sub(attempt) + 1;
+                        format!(" ({left} {} left)", if left == 1 { "try" } else { "tries" })
+                    }
+                    None => String::new(),
+                };
+                self.warn(&format!("{error}; trying again in {wait}s{left}"));
             }
         }
     }

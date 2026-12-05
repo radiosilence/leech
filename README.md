@@ -54,6 +54,12 @@ leech -n --delete ~/photos/ box:backup/photos/   # list what would change
 leech --delete ~/photos/ box:backup/photos/
 ```
 
+Keep a host's copy following a directory while you work on it, deletions included, until ctrl-c:
+
+```sh
+leech -w --delete ~/project/ box:project/
+```
+
 Pull from a host, between two directories here, or a single file:
 
 ```sh
@@ -89,6 +95,7 @@ A location is a local path or `host:path`, as with rsync, where `host` is anythi
 - `--delete` removes destination entries the source lacks. Nothing is deleted if part of the source could not be listed.
 - `--exclude PATTERN` works as in rsync: `*.tmp` matches a name at any depth, `/build` only at the top, `docs/*.pdf` a path at any depth, and `cache/` only directories. Excluded destination entries are not deleted.
 - `-n`/`--dry-run` lists what would be sent, created and deleted.
+- `-w`/`--watch` keeps watching a local source after copying it and copies again whenever something in it changes, until interrupted; with `--delete`, removals are carried over too. Changes within 300 ms of each other are taken together, and changes to excluded paths are ignored.
 
 `-a`, `-r` and `-z` are accepted and ignored, for habit's sake.
 
@@ -97,7 +104,7 @@ Exit status is 0 when everything was copied, 23 when some files were not (as rsy
 ## Bad links
 
 - Each file is written to `.name.leech.part` beside its destination and renamed into place once all its pieces are verified, so a destination file is never half-written.
-- When the SSH connection drops, or no data moves for `--stall` seconds (120), the attempt is started again, up to `--retries` times (5), with a growing wait. Finished files are then unchanged, and part files are checked and resumed. Running the same command again after an interruption does the same.
+- When the SSH connection drops, or no data moves for `--stall` seconds (120), the attempt is started again after a wait that grows to 30 seconds, for as long as leech is left running, as a BitTorrent client would. `--retries N` gives up instead after N attempts in a row that moved no data, for scripts that must finish. Finished files are then unchanged, and part files are checked and resumed. Running the same command again after an interruption does the same. Errors that another attempt cannot fix, such as an unknown host, refused authentication or a missing source, end the copy at once.
 - A piece that fails verification three times, or that the sender can no longer read, fails the files it holds rather than the whole transfer: the source is most likely changing under it.
 
 ## Networking

@@ -7,7 +7,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn leech(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_leech"));
@@ -230,6 +230,46 @@ impl Drop for Background {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Waits up to ten seconds for `ok` to hold.
+fn eventually(what: &str, ok: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn watch_carries_changes_until_stopped() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), "one").unwrap();
+    let _w = Background(
+        leech(t.path())
+            .args(["--watch", "--delete", "--exclude", "*.tmp"])
+            .arg(format!("{}/", src.display()))
+            .arg(&dst)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    eventually("the first copy", || dst.join("a.txt").exists());
+    std::fs::write(src.join("b.txt"), "two").unwrap();
+    std::fs::write(src.join("a.txt"), "changed").unwrap();
+    eventually("changes", || {
+        std::fs::read_to_string(dst.join("a.txt")).ok().as_deref() == Some("changed") && dst.join("b.txt").exists()
+    });
+    std::fs::remove_file(src.join("b.txt")).unwrap();
+    eventually("the deletion", || !dst.join("b.txt").exists());
+    std::fs::write(src.join("x.tmp"), "skip").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!dst.join("x.tmp").exists());
 }
 
 #[test]

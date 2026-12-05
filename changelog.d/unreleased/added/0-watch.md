@@ -1,0 +1,1 @@
+- **`--watch`.** `-w` keeps watching a local source after copying it and copies again whenever it changes, until interrupted; with `--delete`, removals follow. Bursts of changes are taken together, and changes to excluded paths are ignored.

@@ -19,6 +19,7 @@ mod serve;
 mod sync;
 mod ui;
 mod units;
+mod watch;
 mod worker;
 
 use std::collections::HashSet;
@@ -86,10 +87,16 @@ struct CopyArgs {
     /// Leave out paths matching PATTERN (rsync style; may be repeated).
     #[arg(long, value_name = "PATTERN")]
     exclude: Vec<String>,
-    /// How many times to start again after losing the connection or
-    /// stalling.
-    #[arg(long, default_value_t = 5, value_name = "N")]
-    retries: u32,
+    /// After copying, keep watching the source (which must be local) and
+    /// copy again whenever it changes, until interrupted. With --delete,
+    /// removals are carried over too.
+    #[arg(short = 'w', long, conflicts_with = "dry_run")]
+    watch: bool,
+    /// Give up after N attempts in a row lose the connection or stall
+    /// without moving any data. By default leech keeps trying until
+    /// interrupted.
+    #[arg(long, value_name = "N")]
+    retries: Option<u32>,
     #[command(flatten)]
     net: NetArgs,
     #[command(flatten)]
@@ -442,6 +449,11 @@ async fn copy(a: CopyArgs) -> ExitCode {
         retries: a.retries,
         stall: Duration::from_secs(a.net.stall.max(5)),
     };
+    if a.watch {
+        return watching(&src, &dst, &opts, style, a.out.verbose)
+            .await
+            .unwrap_or_else(fail);
+    }
     let ui = Ui::start(style, a.out.verbose);
     let result = tokio::select! {
         r = sync::run(&src, &dst, &opts, ui.reporter()) => Some(r),
@@ -451,6 +463,45 @@ async fn copy(a: CopyArgs) -> ExitCode {
     match result {
         None => finish(Err(public::Interrupted.into()), style, &shown, ("send", "sent")),
         Some(r) => finish(r, style, &shown, ("send", "sent")),
+    }
+}
+
+/// `--watch`: copies, then again after each change to the source, until
+/// interrupted. A copy that fails is reported and watching carries on.
+async fn watching(
+    src: &Location,
+    dst: &Location,
+    opts: &sync::Options,
+    style: Style,
+    verbose: bool,
+) -> anyhow::Result<ExitCode> {
+    let Location::Local(path) = src else {
+        anyhow::bail!("--watch needs a local source");
+    };
+    let filter = filter::Filter::new(&proto::FilterSpec {
+        exclude: opts.exclude.clone(),
+    })?;
+    // Watching starts before the first copy, so a change made during it
+    // is not missed.
+    let mut watcher = watch::Watcher::new(std::path::Path::new(path), filter)?;
+    loop {
+        let ui = Ui::start(style, verbose);
+        let result = tokio::select! {
+            r = sync::run(src, dst, opts, ui.reporter()) => Some(r),
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        let shown = ui.finish().await;
+        let Some(result) = result else {
+            return Ok(ExitCode::SUCCESS);
+        };
+        let _ = finish(result, style, &shown, ("send", "sent"));
+        if style == Style::Tty {
+            eprintln!("watching {src} for changes (ctrl-c to stop)");
+        }
+        tokio::select! {
+            r = watcher.changed() => r?,
+            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+        }
     }
 }
 

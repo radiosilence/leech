@@ -55,7 +55,9 @@ pub struct Options {
     pub keep_remote: bool,
     /// Bytes a second to hold the data to.
     pub limit: Option<u64>,
-    pub retries: u32,
+    /// Failed attempts in a row, with no data moved, to give up after;
+    /// `None` keeps trying until interrupted.
+    pub retries: Option<u32>,
     /// An attempt that moves no data for this long is started again.
     pub stall: Duration,
 }
@@ -77,7 +79,7 @@ impl Default for Options {
             remote_leech: None,
             keep_remote: true,
             limit: None,
-            retries: 5,
+            retries: None,
             stall: Duration::from_secs(120),
         }
     }
@@ -162,7 +164,9 @@ pub enum Report {
     },
     Retry {
         attempt: u32,
-        retries: u32,
+        /// The most failures in a row allowed, if limited.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retries: Option<u32>,
         error: String,
         wait: u64,
     },
@@ -228,6 +232,8 @@ pub async fn run(src: &Location, dst: &Location, opts: &Options, report: Reporte
     let start = Instant::now();
     let mut tunnel = opts.tunnel;
     let mut attempt = 0;
+    // Failed attempts since data last moved.
+    let mut failures = 0;
     // Work done by attempts that failed: the last one finds those files
     // unchanged.
     let mut carried = Tally::default();
@@ -244,14 +250,17 @@ pub async fn run(src: &Location, dst: &Location, opts: &Options, report: Reporte
                 o.unchanged = o.unchanged.saturating_sub(carried.files);
                 return Ok(o);
             }
-            Err(e) if attempt <= opts.retries && retryable(&e) => {
+            Err(e) if retryable(&e) && opts.retries.is_none_or(|n| failures < n) => {
                 let t = *tally.lock().unwrap();
                 carried.files += t.files;
                 carried.bytes += t.bytes;
                 carried.downloaded += t.downloaded;
-                let wait = (2u64 << (attempt - 1).min(4)).min(30);
+                // An attempt that moved data was worth making: the count,
+                // and the wait, start over.
+                failures = if t.downloaded > 0 { 1 } else { failures + 1 };
+                let wait = (2u64 << (failures - 1).min(4)).min(30);
                 report(Report::Retry {
-                    attempt,
+                    attempt: failures,
                     retries: opts.retries,
                     error: format!("{e:#}"),
                     wait,
