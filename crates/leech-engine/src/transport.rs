@@ -157,6 +157,44 @@ pub enum Route {
     },
 }
 
+/// How a connection reached its peer, for showing to people.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Via {
+    #[default]
+    Direct,
+    Socks5,
+    Http,
+    /// A command's stdio, such as `ssh -W`.
+    Command,
+    /// The peer connected to us.
+    Incoming,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Direct => "direct",
+            Via::Socks5 => "socks5",
+            Via::Http => "http",
+            Via::Command => "command",
+            Via::Incoming => "incoming",
+        }
+    }
+}
+
+impl fmt::Display for Via {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a connection went through: its route and whether it is TLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Link {
+    pub via: Via,
+    pub tls: bool,
+}
+
 #[derive(Clone)]
 pub struct Connector {
     pub route: Route,
@@ -176,6 +214,12 @@ impl Default for Connector {
 
 impl Connector {
     pub async fn connect(&self, addr: &PeerAddr) -> io::Result<PeerStream> {
+        Ok(self.connect_link(addr).await?.0)
+    }
+
+    /// Connects as [`Connector::connect`] does, also saying which route was
+    /// taken: with a fallback, the one that worked.
+    pub async fn connect_link(&self, addr: &PeerAddr) -> io::Result<(PeerStream, Link)> {
         tokio::time::timeout(self.timeout, self.via(&self.route, addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connecting to {addr} timed out")))?
@@ -183,29 +227,29 @@ impl Connector {
 
     /// Connects over `route`, TLS included, so a fallback also covers a path
     /// that lets TCP through but nothing after it.
-    fn via<'a>(
-        &'a self,
-        route: &'a Route,
-        addr: &'a PeerAddr,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<PeerStream>> + Send + 'a>> {
-        Box::pin(async move {
-            if let Route::Fallback { first, patience, then } = route {
-                return match tokio::time::timeout(*patience, self.via(first, addr)).await {
-                    Ok(Ok(s)) => Ok(s),
-                    _ => self.via(then, addr).await,
-                };
+    async fn via(&self, route: &Route, addr: &PeerAddr) -> io::Result<(PeerStream, Link)> {
+        if let Route::Fallback { first, patience, then } = route {
+            return match tokio::time::timeout(*patience, Box::pin(self.via(first, addr))).await {
+                Ok(Ok(s)) => Ok(s),
+                _ => Box::pin(self.via(then, addr)).await,
+            };
+        }
+        let raw = raw(route, addr).await?;
+        let via = match route {
+            Route::Proxy(Proxy::Socks5 { .. }) => Via::Socks5,
+            Route::Proxy(Proxy::Http { .. }) => Via::Http,
+            Route::Command(_) => Via::Command,
+            Route::Direct | Route::Fallback { .. } => Via::Direct,
+        };
+        match &self.tls {
+            None => Ok((raw, Link { via, tls: false })),
+            Some(cfg) => {
+                let s = tokio_rustls::TlsConnector::from(cfg.clone())
+                    .connect(Pinned::server_name(), raw)
+                    .await?;
+                Ok((Box::new(s) as PeerStream, Link { via, tls: true }))
             }
-            let raw = raw(route, addr).await?;
-            match &self.tls {
-                None => Ok(raw),
-                Some(cfg) => {
-                    let s = tokio_rustls::TlsConnector::from(cfg.clone())
-                        .connect(Pinned::server_name(), raw)
-                        .await?;
-                    Ok(Box::new(s) as PeerStream)
-                }
-            }
-        })
+        }
     }
 }
 

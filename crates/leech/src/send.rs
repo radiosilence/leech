@@ -11,10 +11,11 @@ use leech_engine::{Bitfield, Event as TorrentEvent, FileStorage, Order, Session,
 use leech_torrent::Info;
 use leech_torrent::create::{self, Options, PieceCache, Progress, Source, SourceFile};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::hashcache::HashCache;
 use crate::net;
-use crate::proto::{BuildReply, Entry, Event, Net, Started};
+use crate::proto::{BuildReply, Entry, Event, Net, PeerProgress, Started};
 
 pub struct Prepared {
     pub info: Arc<Info>,
@@ -194,12 +195,21 @@ pub async fn build_reporting(
 pub struct Sending {
     pub torrent: Torrent,
     session: Session,
+    /// Ends the task passing the torrent's events on.
+    done: CancellationToken,
 }
 
 impl Sending {
     pub fn stop(&self) {
+        self.done.cancel();
         self.torrent.stop();
         self.session.shutdown();
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.done.cancel();
     }
 }
 
@@ -209,6 +219,7 @@ pub async fn seed(
     net: &Net,
     tls: Option<&Pinned>,
     limit: Option<u64>,
+    peers: bool,
     events: mpsc::UnboundedSender<Event>,
 ) -> anyhow::Result<(Sending, Started)> {
     let setup = net::session(net, tls).await?;
@@ -228,9 +239,29 @@ pub async fn seed(
     if let Some((peer, _)) = setup.dial {
         torrent.add_peers([peer]);
     }
+    let done = CancellationToken::new();
+    let watched = peers.then(|| torrent.clone());
+    let ended = done.clone();
     tokio::spawn(async move {
         let mut reported = std::collections::HashSet::new();
-        while let Some(e) = rx.recv().await {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            let e = tokio::select! {
+                _ = ended.cancelled() => return,
+                e = rx.recv() => match e {
+                    Some(e) => e,
+                    None => return,
+                },
+                _ = tick.tick(), if watched.is_some() => {
+                    let Some(t) = &watched else { continue };
+                    let s = t.stats();
+                    let _ = events.send(Event::Peers {
+                        connections: s.peers.len() as u32,
+                        peers: PeerProgress::list(&s.peers),
+                    });
+                    continue;
+                }
+            };
             let event = match e {
                 TorrentEvent::StorageError { piece, error, .. } if reported.insert(piece) => {
                     Event::Unreadable { piece, error }
@@ -249,6 +280,7 @@ pub async fn seed(
         Sending {
             torrent,
             session: setup.session,
+            done,
         },
         Started {
             port: setup.port,

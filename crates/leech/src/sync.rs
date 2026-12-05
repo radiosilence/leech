@@ -24,8 +24,8 @@ use crate::location::{self, Location};
 use crate::pick::{self, Chooser, Pick};
 use crate::plan::{self, PlanOptions};
 use crate::proto::{
-    ApplyReply, BuildReply, Entry, Event, FilterSpec, HelloReply, ManifestReply, Net, Op, RecvFile, Request, RouteSpec,
-    Started, StatReply, Summary,
+    ApplyReply, BuildReply, Entry, Event, FilterSpec, HelloReply, ManifestReply, Net, Op, PeerProgress, RecvFile,
+    Request, RouteSpec, Snapshot, Started, StatReply, Summary,
 };
 use crate::remote::{Endpoint, Lost, Ssh};
 use crate::routes;
@@ -413,6 +413,16 @@ impl Liveness {
     }
 }
 
+/// Puts the sender's connections, when this end is the sender and reports
+/// them, in place of the receiver's in `s`; the rest of the receiver's
+/// progress stands.
+fn with_sender_peers(s: &mut Snapshot, sender: Option<&(u32, Vec<PeerProgress>)>) {
+    if let Some((connections, peers)) = sender {
+        s.connections = *connections;
+        s.peers.clone_from(peers);
+    }
+}
+
 /// Passes events on, and acts on those that need it.
 async fn pump(
     mut rx: mpsc::UnboundedReceiver<(Side, Event)>,
@@ -421,16 +431,23 @@ async fn pump(
     tally: Arc<Mutex<Tally>>,
     report: Reporter,
 ) {
-    while let Some((side, event)) = rx.recv().await {
-        match &event {
+    // The sender's connections, when it is this end and reports them.
+    let mut sender_peers = None;
+    while let Some((side, mut event)) = rx.recv().await {
+        match &mut event {
+            Event::Peers { connections, peers } => {
+                sender_peers = Some((*connections, std::mem::take(peers)));
+                continue;
+            }
             Event::Progress(s) if side == Side::Dst => {
                 live.saw(s.downloaded);
                 tally.lock().unwrap().downloaded = s.downloaded;
+                with_sender_peers(s, sender_peers.as_ref());
             }
             Event::FileDone { size, .. } if side == Side::Dst => {
                 let mut t = tally.lock().unwrap();
                 t.files += 1;
-                t.bytes += size;
+                t.bytes += *size;
             }
             Event::ConnectFailed { error, .. } => {
                 live.state.lock().unwrap().last_error = Some(error.clone());
@@ -930,6 +947,7 @@ impl Copy<'_> {
                         },
                         tls: None,
                         limit: self.opts.limit,
+                        peers: false,
                     })
                     .await?;
             }
@@ -940,6 +958,7 @@ impl Copy<'_> {
                             net: listen(*tunnel),
                             tls: tls(dh),
                             limit: self.opts.limit,
+                            peers: false,
                         })
                         .await?,
                 )?;
@@ -963,6 +982,9 @@ impl Copy<'_> {
                         },
                         tls: tls(dh),
                         limit: self.opts.limit,
+                        // A push: show this end's connections rather than
+                        // the receiver's view of them.
+                        peers: true,
                     })
                     .await?;
             }
@@ -993,5 +1015,54 @@ impl Copy<'_> {
         };
         summary.failed.extend(skipped);
         Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::FileProgress;
+
+    #[test]
+    fn a_push_shows_the_senders_connections_and_the_receivers_files() {
+        let peer = |addr: &str| PeerProgress {
+            addr: addr.into(),
+            route: "direct".into(),
+            tls: true,
+            rate_down: 0,
+            rate_up: 1,
+            downloaded: 0,
+            uploaded: 1,
+            choked: true,
+            interested: false,
+            choking: false,
+            peer_interested: true,
+            outstanding: 0,
+            client: None,
+        };
+        let receiver = Snapshot {
+            verified: 1,
+            total: 2,
+            connections: 1,
+            files_total: 3,
+            files_active: 1,
+            active: vec![FileProgress {
+                path: leech_backend::RelPath::new("a").unwrap(),
+                done: 1,
+                size: 2,
+                rate: 1,
+            }],
+            peers: vec![peer("127.0.0.1:2")],
+            ..Snapshot::default()
+        };
+        let mut s = receiver.clone();
+        with_sender_peers(&mut s, None);
+        assert_eq!(s, receiver);
+
+        let sender = (2, vec![peer("127.0.0.1:3"), peer("127.0.0.1:4")]);
+        with_sender_peers(&mut s, Some(&sender));
+        assert_eq!((s.connections, s.peers.len()), (2, 2));
+        assert_eq!(s.peers[0].addr, "127.0.0.1:3");
+        assert_eq!((s.files_active, &s.active), (1, &receiver.active));
     }
 }

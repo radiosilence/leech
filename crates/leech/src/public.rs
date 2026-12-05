@@ -138,6 +138,8 @@ fn snapshot(torrent: &Torrent, files: u64) -> Snapshot {
         wasted: s.wasted,
         hash_failures: s.hash_failures,
         reconnects: 0,
+        peers: crate::proto::PeerProgress::list(&s.peers),
+        ..Snapshot::default()
     }
 }
 
