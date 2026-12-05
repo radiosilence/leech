@@ -571,6 +571,77 @@ fn a_stuck_control_connection_is_dropped_and_reconnected() {
 }
 
 #[test]
+fn a_reconnection_that_hangs_is_killed_and_made_again() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let data = bytes(24_000_000, 17);
+    let src = home.join("big.bin");
+    fs::write(&src, &data).unwrap();
+    let hang = home.join("hang-once");
+    let child = leech(home)
+        .env("LEECH_SILENCE", "3")
+        .env("FAKE_SSH_HANG_ONCE", &hang)
+        .args(["--limit", "3M"])
+        .arg(&src)
+        .arg("hang:got.bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually("the transfer to start", || home.join(".got.bin.leech.part").exists());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fs::write(&hang, "").unwrap();
+    drop_control(child.id());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!hang.exists(), "the reconnection never ran: {err}");
+    assert!(err.contains("no answer from hang within 3s"), "{err}");
+    assert!(err.contains("reconnected to hang"), "{err}");
+    assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
+}
+
+#[test]
+fn a_copy_stopped_by_a_signal_takes_its_ssh_with_it() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let src = home.join("big.bin");
+    fs::write(&src, bytes(24_000_000, 19)).unwrap();
+    for sig in ["-TERM", "-HUP"] {
+        let child = leech(home)
+            .env("LEECH_LINGER", "2")
+            .args(["--limit", "1M"])
+            .arg(&src)
+            .arg("term:got.bin")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        eventually("the transfer to start", || home.join(".got.bin.leech.part").exists());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let out = Command::new("pgrep")
+            .args(["-P", &child.id().to_string()])
+            .output()
+            .unwrap();
+        let ssh: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert!(!ssh.is_empty(), "no ssh to watch");
+        Command::new("kill")
+            .args([sig, &child.id().to_string()])
+            .status()
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{}", stderr(&out));
+        eventually("its ssh to exit", || {
+            ssh.iter()
+                .all(|p| !Command::new("kill").args(["-0", p]).status().unwrap().success())
+        });
+    }
+}
+
+#[test]
 fn serve_sends_heartbeats() {
     use std::io::BufRead;
     let mut child = Command::new(env!("CARGO_BIN_EXE_leech"))

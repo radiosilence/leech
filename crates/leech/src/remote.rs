@@ -386,7 +386,8 @@ struct Supervisor {
 /// reconnects and sends again what is waiting for an answer. A connection
 /// the host has said nothing on for [`crate::proto::silence`] counts as
 /// dropped, its ssh killed: the host sends heartbeats, so that is an ssh
-/// that is stuck rather than a host that is busy.
+/// that is stuck rather than a host that is busy. A reconnection that has
+/// not reached the host within the same time is killed and tried again.
 async fn supervise(mut s: Supervisor) {
     let silence = crate::proto::silence();
     loop {
@@ -446,7 +447,14 @@ async fn supervise(mut s: Supervisor) {
                 _ = s.inner.closing.cancelled() => return s.inner.close(why),
             }
             let quiet: Note = Arc::new(|_| {});
-            match s.ssh.open(&args, &*quiet).await {
+            // ssh's own timeouts leave gaps (a name lookup that hangs, a
+            // connection that opens and then says nothing): an attempt that
+            // has not reached the host in time is killed and made again.
+            let opened = match tokio::time::timeout(silence, s.ssh.open(&args, &*quiet)).await {
+                Ok(r) => r,
+                Err(_) => Err(Lost(format!("no answer from {} within {}s", s.ssh.host, silence.as_secs())).into()),
+            };
+            match opened {
                 Ok(conn) => break conn,
                 Err(e) if e.is::<Gone>() => return s.inner.close(e.to_string()),
                 Err(e) if e.is::<Taken>() => {

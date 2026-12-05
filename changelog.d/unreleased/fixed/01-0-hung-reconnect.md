@@ -1,0 +1,1 @@
+- **A reconnection that hangs is abandoned.** An attempt to reconnect that has not reached the host within 90 seconds is killed and made again. SSH's own timeouts do not cover every stall, such as a name lookup that never returns, and a single stuck attempt used to leave a copy waiting for good.

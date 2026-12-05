@@ -492,7 +492,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
     let ui = Ui::start(style, a.out.verbose);
     let result = tokio::select! {
         r = sync::run(&src, &dst, &opts, ui.reporter()) => Some(r),
-        _ = tokio::signal::ctrl_c() => None,
+        _ = stop_requested() => None,
     };
     let shown = ui.finish().await;
     match result {
@@ -523,7 +523,7 @@ async fn watching(
         let ui = Ui::start(style, verbose);
         let result = tokio::select! {
             r = sync::run(src, dst, opts, ui.reporter()) => Some(r),
-            _ = tokio::signal::ctrl_c() => None,
+            _ = stop_requested() => None,
         };
         let shown = ui.finish().await;
         let Some(result) = result else {
@@ -535,7 +535,7 @@ async fn watching(
         }
         tokio::select! {
             r = watcher.changed() => r?,
-            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+            _ = stop_requested() => return Ok(ExitCode::SUCCESS),
         }
     }
 }
@@ -553,15 +553,35 @@ async fn public_command(
     let on_signal = {
         let stop = stop.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                stop.cancel();
-            }
+            stop_requested().await;
+            stop.cancel();
         })
     };
     let result = run(ui.reporter(), stop).await;
     on_signal.abort();
     let shown = ui.finish().await;
     finish(result, style, &shown, verbs)
+}
+
+/// Waits for ctrl-c, or on Unix for SIGTERM or SIGHUP as well, so that a
+/// leech stopped by a service manager or a closed terminal ends the way an
+/// interrupted one does, taking its ssh connections with it.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+            tokio::select! {
+                r = tokio::signal::ctrl_c() => if r.is_err() { std::future::pending::<()>().await },
+                _ = term.recv() => {}
+                _ = hup.recv() => {}
+            }
+            return;
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Prints how a command went and picks its exit status.

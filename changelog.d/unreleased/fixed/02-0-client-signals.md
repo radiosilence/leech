@@ -1,0 +1,1 @@
+- **SIGTERM and SIGHUP stop a copy as ctrl-c does.** leech now ends its SSH connections when it is sent SIGTERM or SIGHUP, as by a service manager or a closed terminal. Before, it exited and left them running.

@@ -5,12 +5,15 @@ $FAKE_SSH_HOME and a PATH without leech on it.
   ssh [options] host command...   runs the command with sh, as sshd would
   ssh -G host                     prints the host's configuration
   ssh -W host:port host           relays stdio to host:port
+
+FAKE_SSH_HANG_ONCE names a file: while it exists, the next command hangs.
 """
 
 import os
 import socket
 import sys
 import threading
+import time
 
 TAKES_VALUE = {"-o", "-p", "-i", "-F", "-l", "-J", "-W", "-b", "-c", "-m", "-E", "-L", "-R", "-D"}
 
@@ -57,6 +60,13 @@ if "-W" in opts:
             break
         os.write(1, data)
     sys.exit(0)
+
+# A connection that opens and then says nothing, once: the file named is
+# removed by the first command run after it appears.
+hang = os.environ.get("FAKE_SSH_HANG_ONCE")
+if hang and os.path.exists(hang):
+    os.remove(hang)
+    time.sleep(3600)
 
 home = os.environ["FAKE_SSH_HOME"]
 env = {"HOME": home, "PATH": "/usr/bin:/bin", "SHELL": "/bin/sh"}
