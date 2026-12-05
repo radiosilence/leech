@@ -23,6 +23,8 @@ pub struct TorrentSpec {
     pub storage: Arc<dyn Storage>,
     /// Pieces already present and verified.
     pub have: Bitfield,
+    /// Pieces not to fetch: the torrent completes without them.
+    pub unwanted: Vec<u32>,
     pub order: Order,
     /// Connections to open to each peer address. A private transfer opens
     /// several to its one peer, so a stalled TCP connection costs a fraction
@@ -48,6 +50,7 @@ impl TorrentSpec {
             info,
             storage,
             have,
+            unwanted: Vec::new(),
             order: Order::RarestFirst,
             connections_per_peer: 1,
             max_connections: 50,
@@ -252,7 +255,10 @@ pub struct Torrent(pub(crate) Arc<TorrentShared>);
 impl Torrent {
     pub(crate) fn start(session: Arc<SessionInner>, spec: TorrentSpec) -> Torrent {
         let info = spec.info;
-        let picker = Picker::new(info.clone(), spec.have, spec.order);
+        let mut picker = Picker::new(info.clone(), spec.have, spec.order);
+        for p in spec.unwanted {
+            picker.unwant(p);
+        }
         let verified_bytes: u64 = picker.have().ones().map(|p| payload_in(&info, p)).sum();
         let complete = picker.is_complete();
         let shared = Arc::new(TorrentShared {
