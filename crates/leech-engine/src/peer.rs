@@ -24,7 +24,7 @@ use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
 use crate::picker::{BlockOutcome, ConnId};
 use crate::torrent::{Cmd, Event, PeerCounters, State, TorrentShared};
 use crate::transport::{Link, PeerAddr, PeerStream};
-use crate::window::Window;
+use crate::window::{Latency, Window};
 use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
 
 /// Requests we queue for one peer, and advertise as `reqq`.
@@ -90,7 +90,9 @@ struct Conn {
     am_interested: bool,
     peer_choking: bool,
     got_bitfield: bool,
-    outstanding: HashMap<BlockRef, Instant>,
+    /// Requests sent and not yet answered: when each was sent, and whether
+    /// it was sent with little ahead of it while `recv` was probing.
+    outstanding: HashMap<BlockRef, (Instant, bool)>,
     uploads_queued: VecDeque<BlockRef>,
     uploads: FuturesUnordered<Upload>,
     /// Bytes of the uploads in `uploads`.
@@ -149,8 +151,8 @@ pub(crate) async fn run(
         uploads_queued: VecDeque::new(),
         uploads: FuturesUnordered::new(),
         uploads_bytes: 0,
-        recv: Window::new(now),
-        send: Window::new(now),
+        recv: Window::new(Latency::Shortest, now),
+        send: Window::new(Latency::Typical, now),
         peer_ext: ExtHandshake::default(),
         last_progress: now,
         read_after: None,
@@ -439,8 +441,9 @@ impl Conn {
     fn on_served(&mut self, s: Served) {
         self.uploads_bytes -= s.len;
         if let Some(read) = s.read {
-            self.send.latency(read);
-            self.send.delivered(Instant::now(), s.len);
+            let now = Instant::now();
+            self.send.latency(now, read, false);
+            self.send.delivered(now, s.len);
         }
     }
 
@@ -532,10 +535,9 @@ impl Conn {
             }
         }
         let now = Instant::now();
-        if let Some(asked) = self.outstanding.remove(&b) {
-            self.recv.latency(now.duration_since(asked));
+        if let Some((asked, clean)) = self.outstanding.remove(&b) {
+            self.recv.latency(now, now.duration_since(asked), clean);
         }
-        self.recv.delivered(now, len);
         self.counters
             .outstanding
             .store(self.outstanding.len() as u64, Ordering::Relaxed);
@@ -546,6 +548,7 @@ impl Conn {
         let outcome = self.t.state.lock().unwrap().picker.on_block(self.id, b);
         match outcome {
             BlockOutcome::Accepted { cancel } => {
+                self.recv.delivered(now, len);
                 self.t.downloaded.fetch_add(len, Ordering::Relaxed);
                 if let Some(other) = cancel
                     && let Some(p) = self.t.state.lock().unwrap().peers.get(&other)
@@ -643,10 +646,11 @@ impl Conn {
             conn = ?self.id,
             outstanding = self.outstanding.len(),
             queue_target = self.queue_target(now),
-            recv_rate = self.recv.rate() as u64,
+            recv_rate = self.recv.rate(now) as u64,
+            probing = self.recv.probing(now),
             uploads_bytes = self.uploads_bytes,
             uploads_queued = self.uploads_queued.len(),
-            send_rate = self.send.rate() as u64,
+            send_rate = self.send.rate(now) as u64,
             "pipeline"
         );
 
@@ -709,8 +713,11 @@ impl Conn {
             };
             picker.pick(self.id, &p.bits, want, now, STALE_AFTER, &mut picked);
         }
+        // While probing, the window is at its floor, so these have little
+        // ahead of them and their latency measures the path.
+        let clean = self.recv.probing(now);
         for &b in &picked {
-            self.outstanding.insert(b, now);
+            self.outstanding.insert(b, (now, clean));
             self.send(Message::Request(b))?;
         }
         self.counters
