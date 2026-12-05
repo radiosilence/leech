@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.8
+
+### Added
+
+- **Files in progress and connections in the progress view.** Below the totals, a copy, `share` or `get` lists the busiest files being received (bytes verified, rate) and the busiest data connections (address, route, TLS, rates, and whether each is receiving, sending, choked, waiting or queued), with a count of the rest, so the view stays a fixed height. `--json` progress events carry the same data as `active`, `files_active` and `peers`.
+- **`--pick PATTERN` copies or fetches only the files matching it.** Patterns are read as `--exclude` reads them, for copies in either direction and for `get`, which fetches only the chosen files' pieces. On a terminal the matches are listed in a checklist to untick what is not wanted; elsewhere every match is taken. With `--delete`, nothing outside the pick is deleted.
+
+### Fixed
+
+- **A reconnection that hangs is abandoned.** An attempt to reconnect that has not reached the host within 90 seconds is killed and made again. SSH's own timeouts do not cover every stall, such as a name lookup that never returns, and a single stuck attempt used to leave a copy waiting for good.
+- **SIGTERM and SIGHUP stop a copy as ctrl-c does.** leech now ends its SSH connections when it is sent SIGTERM or SIGHUP, as by a service manager or a closed terminal. Before, it exited and left them running.
+
+### Internal
+
+- **The README records a measured transfer speed.** One gigabyte between two hosts over Tailscale, set against plain TCP on the same path, so that throughput regressions and improvements have a baseline.
+
 ## 0.0.7
 
 ### Fixed
