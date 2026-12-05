@@ -24,6 +24,59 @@ Release binaries are built for Linux (static, so they run on any distribution) a
 
 Only the machine running `leech` needs it. Nothing is built on a host: one without a leech that speaks the same protocol is sent a ready-made binary over the SSH connection, gzipped when the host has gzip. That is this binary when the host has the same operating system and architecture (and this one is static), otherwise the release binary for the host, downloaded here once and kept in `~/.cache/leech/bin`, so the host needs no internet access. The host keeps that one copy in its `~/.cache/leech/bin` for next time, older versions removed; `--no-keep` runs it from a temporary file deleted when the transfer ends instead, and `--remote-leech PATH` uses a leech already there.
 
+### Shell completion
+
+leech completes its own arguments, host aliases from `~/.ssh/config`, and paths on hosts (listed over SSH with `ls`, so leech need not be installed there). Add one line to the shell's startup file:
+
+```sh
+source <(leech completions zsh)     # ~/.zshrc, after compinit
+source <(leech completions bash)    # ~/.bashrc
+leech completions fish | source     # ~/.config/fish/config.fish
+```
+
+The code printed is a small stub that asks `leech`, found on `PATH`, for candidates at each press of tab, so it never goes out of date and can be saved to a file instead of run at every start. `COMPLETE=zsh leech` prints the same stub. Completing a path on a host makes an SSH connection each time; with `ControlMaster` set up in `~/.ssh/config` that is quick.
+
+## Quickstart
+
+Copy a directory to a host. The host needs SSH and nothing else: leech installs itself there the first time.
+
+```sh
+leech ~/photos box:backup/                # creates backup/photos on box
+leech ~/photos/ box:backup/photos/        # the same: contents into that directory
+```
+
+Run it again and only what changed is sent. Interrupt it (ctrl-c, a dropped connection) and the same command resumes from the pieces already verified.
+
+Mirror, removing files the source no longer has, after looking first:
+
+```sh
+leech -n --delete ~/photos/ box:backup/photos/   # list what would change
+leech --delete ~/photos/ box:backup/photos/
+```
+
+Pull from a host, between two directories here, or a single file:
+
+```sh
+leech box:/var/log/app ./logs             # creates ./logs/app
+leech ~/src/project/ /Volumes/backup/project/
+leech box:big.iso ~/Downloads/
+```
+
+On a shared link, hold it to a rate; through a proxy, or when the host's port is blocked:
+
+```sh
+leech --limit 2M ~/photos box:backup/     # 2 MB/s; 20mbit for bits
+leech --proxy socks5://127.0.0.1:1080 ~/photos box:backup/
+leech --tunnel ~/photos box:backup/       # carry the data over SSH
+```
+
+Share something as a public torrent, and fetch it elsewhere:
+
+```sh
+leech share ~/album                       # prints a magnet link, seeds until ctrl-c
+leech get 'magnet:?xt=urn:btih:…' ~/in
+```
+
 ## Copying
 
 A location is a local path or `host:path`, as with rsync, where `host` is anything `ssh` accepts (`user@host`, an alias from `~/.ssh/config`, `[::1]`). A relative remote path is relative to the remote home directory.
@@ -82,15 +135,6 @@ A torrent holds files and their modification times and executable bits. It canno
 
 ```sh
 leech ls box:backup      # list a directory, here or on a host
-```
-
-## Completion
-
-leech completes its own arguments, including paths on hosts (listed over SSH with `ls`, so leech need not be installed there) and host aliases from `~/.ssh/config`:
-
-```sh
-source <(COMPLETE=bash leech)      # bash; or zsh
-COMPLETE=fish leech | source       # fish
 ```
 
 ## How it works

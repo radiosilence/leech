@@ -1,5 +1,5 @@
 //! Completing locations for shells that ask leech itself
-//! (`source <(COMPLETE=bash leech)`): local paths, SSH hosts from
+//! (`source <(leech completions bash)`): local paths, SSH hosts from
 //! `~/.ssh/config`, and paths on a host, listed over SSH without leech
 //! having to be installed there.
 

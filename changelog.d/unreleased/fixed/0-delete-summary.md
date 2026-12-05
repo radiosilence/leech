@@ -1,0 +1,1 @@
+- **Deletions are reported when nothing else changed.** A `--delete` run that only removed files said "nothing to send" without the count.

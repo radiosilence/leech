@@ -1,0 +1,1 @@
+- **README.** Install covers shell completion, and a quickstart walks through copying, mirroring, pulling, rate limits, proxies and public torrents.

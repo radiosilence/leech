@@ -257,6 +257,12 @@ enum Cmd {
     },
     /// The far end of a transfer, started over SSH.
     #[command(hide = true)]
+    /// Print the shell code that sets up completion:
+    /// `source <(leech completions zsh)`.
+    Completions {
+        #[arg(value_parser = ["bash", "zsh", "fish", "elvish", "powershell"])]
+        shell: String,
+    },
     Serve {
         /// Speak the control protocol on stdin and stdout.
         #[arg(long)]
@@ -268,7 +274,11 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
+    // The shell code calls `leech` through PATH rather than this file's
+    // path, so a saved copy keeps working after an upgrade moves it.
+    clap_complete::CompleteEnv::with_factory(Cli::command)
+        .completer("leech")
+        .complete();
     let cli = Cli::parse();
     let serving = matches!(cli.command, Some(Cmd::Serve { .. }));
     tracing_subscriber::fmt()
@@ -292,8 +302,18 @@ fn main() -> ExitCode {
     code
 }
 
+fn completions(shell: &str) -> anyhow::Result<ExitCode> {
+    let shells = clap_complete::env::Shells::builtins();
+    let sh = shells
+        .completer(shell)
+        .ok_or_else(|| anyhow::anyhow!("no completion for {shell}"))?;
+    sh.write_registration("COMPLETE", "leech", "leech", "leech", &mut std::io::stdout().lock())?;
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn run(cli: Cli) -> ExitCode {
     let result = match cli.command {
+        Some(Cmd::Completions { shell }) => completions(&shell),
         Some(Cmd::Serve { stdio, protocol }) => {
             if protocol {
                 println!("{}", proto::PROTOCOL);
@@ -526,9 +546,9 @@ fn print_outcome(o: &Outcome, shown: &HashSet<String>, quiet: bool, (verb, done)
         } else {
             parts.last_mut().expect("pushed above").push_str(&rate);
         }
-        if o.deleted > 0 {
-            parts.push(format!("deleted {}", o.deleted));
-        }
+    }
+    if !o.dry_run && o.deleted > 0 {
+        parts.push(format!("deleted {}", o.deleted));
     }
     if o.uploaded > 0 {
         parts.push(format!("{} uploaded", units::bytes(o.uploaded)));

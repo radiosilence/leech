@@ -1,0 +1,1 @@
+- **`leech completions SHELL`.** Prints the completion setup for bash, zsh, fish, elvish or PowerShell, the same as `COMPLETE=SHELL leech`; the code calls `leech` through `PATH`, so a saved copy keeps working after an upgrade.
