@@ -217,7 +217,7 @@ impl Picker {
             }
         }
         if endgame {
-            held.sort_by(|a, b| b.0.cmp(&a.0));
+            held.sort_by_key(|h| std::cmp::Reverse(h.0));
         } else {
             held.sort_by_key(|h| h.0);
         }
@@ -270,7 +270,7 @@ impl Picker {
         if self.have.get(b.piece) {
             return BlockOutcome::Duplicate;
         }
-        let expected_len = if b.offset % BLOCK == 0 && b.piece < self.info.num_pieces() {
+        let expected_len = if b.offset.is_multiple_of(BLOCK) && b.piece < self.info.num_pieces() {
             let idx = b.offset / BLOCK;
             (idx < self.blocks_in(b.piece)).then(|| self.block_len(b.piece, idx))
         } else {
