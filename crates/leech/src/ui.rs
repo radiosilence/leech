@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn lists_the_busiest_files_and_connections_and_counts_the_rest() {
-        let mut v = View::new(Style::Plain, false);
+        let mut v = View::new(Style::Plain, false, Arc::default());
         v.phase = Some(Phase::Transferring);
         v.snap = busy_snapshot(10, 6);
         let lines = v.status();
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn connection_rows_fit_eighty_columns() {
-        let mut v = View::new(Style::Tty, false);
+        let mut v = View::new(Style::Tty, false, Arc::default());
         v.phase = Some(Phase::Transferring);
         v.snap = busy_snapshot(1, 2);
         v.snap.peers[1].addr = "[2001:db8::1]:40123".into();
