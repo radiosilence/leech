@@ -1,0 +1,1 @@
+- **`--pick PATTERN` copies or fetches only the files matching it.** Patterns are read as `--exclude` reads them, for copies in either direction and for `get`, which fetches only the chosen files' pieces. On a terminal the matches are listed in a checklist to untick what is not wanted; elsewhere every match is taken. With `--delete`, nothing outside the pick is deleted.
