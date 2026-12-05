@@ -9,6 +9,7 @@ mod location;
 mod net;
 mod plan;
 mod proto;
+mod public;
 mod recv;
 mod remote;
 mod send;
@@ -154,6 +155,26 @@ struct OutputArgs {
     verbose: bool,
 }
 
+#[derive(Args)]
+struct SwarmArgs {
+    /// The port to accept peers on (default: any free port).
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Leave the DHT out: peers come only from the magnet link and the
+    /// command line.
+    #[arg(long)]
+    no_dht: bool,
+}
+
+impl SwarmArgs {
+    fn swarming(&self) -> public::Swarming {
+        public::Swarming {
+            port: self.port,
+            dht: !self.no_dht,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// List a directory, here or on a host.
@@ -173,6 +194,51 @@ enum Cmd {
         rsh: String,
         #[arg(long, value_name = "PATH")]
         remote_leech: Option<String>,
+    },
+    /// Share a file or directory as a public torrent: prints its magnet link,
+    /// then seeds until interrupted.
+    Share {
+        /// The file or directory to share.
+        #[arg(value_name = "PATH", add = ArgValueCompleter::new(complete::local_path))]
+        path: String,
+        /// Leave out paths matching PATTERN (rsync style; may be repeated).
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Put ADDRESS (a host or IP address others reach this machine at,
+        /// optionally with a port) in the magnet link, so it works without
+        /// the DHT. May be repeated.
+        #[arg(long, value_name = "ADDRESS")]
+        addr: Vec<String>,
+        /// Also write the torrent to FILE.
+        #[arg(long, value_name = "FILE")]
+        torrent: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        swarm: SwarmArgs,
+        #[command(flatten)]
+        out: OutputArgs,
+    },
+    /// Fetch a public torrent into a directory.
+    Get {
+        /// A magnet link, an info hash, or a .torrent file.
+        #[arg(value_name = "SOURCE", add = ArgValueCompleter::new(complete::local_path))]
+        source: String,
+        /// The directory to put it in.
+        #[arg(default_value = ".", value_name = "DIR", add = ArgValueCompleter::new(complete::local_path))]
+        dest: String,
+        /// Fetch from the peer at ADDRESS (host:port). May be repeated.
+        #[arg(long, value_name = "ADDRESS")]
+        peer: Vec<String>,
+        /// Keep sharing it once complete, until interrupted.
+        #[arg(long)]
+        seed: bool,
+        /// Connect to peers through a proxy: socks5://host:port or
+        /// http://host:port. Nothing listens for peers then.
+        #[arg(long, env = "LEECH_PROXY", value_name = "URL")]
+        proxy: Option<String>,
+        #[command(flatten)]
+        swarm: SwarmArgs,
+        #[command(flatten)]
+        out: OutputArgs,
     },
     /// The far end of a transfer, started over SSH.
     #[command(hide = true)]
@@ -231,6 +297,48 @@ async fn run(cli: Cli) -> ExitCode {
         }) => ls(&location, json, &rsh, remote_leech)
             .await
             .map(|()| ExitCode::SUCCESS),
+        Some(Cmd::Share {
+            path,
+            exclude,
+            addr,
+            torrent,
+            swarm,
+            out,
+        }) => {
+            let opts = public::ShareOptions {
+                path,
+                exclude,
+                addrs: addr,
+                torrent_file: torrent,
+                swarm: swarm.swarming(),
+            };
+            return public_command(&out, ("share", "shared"), async |report, stop| {
+                public::share(&opts, &report, stop).await
+            })
+            .await;
+        }
+        Some(Cmd::Get {
+            source,
+            dest,
+            peer,
+            seed,
+            proxy,
+            swarm,
+            out,
+        }) => {
+            let opts = public::GetOptions {
+                source,
+                dest,
+                peers: peer,
+                proxy,
+                seed,
+                swarm: swarm.swarming(),
+            };
+            return public_command(&out, ("get", "got"), async |report, stop| {
+                public::get(&opts, &report, stop).await
+            })
+            .await;
+        }
         None => return copy(cli.copy).await,
     };
     result.unwrap_or_else(|e| {
@@ -284,18 +392,57 @@ async fn copy(a: CopyArgs) -> ExitCode {
     };
     let shown = ui.finish().await;
     match result {
-        None => {
+        None => finish(Err(public::Interrupted.into()), style, &shown, ("send", "sent")),
+        Some(r) => finish(r, style, &shown, ("send", "sent")),
+    }
+}
+
+/// Runs `share` or `get` with progress shown as `out` says, stopping it on
+/// ctrl-c.
+async fn public_command(
+    out: &OutputArgs,
+    verbs: (&str, &str),
+    run: impl AsyncFnOnce(sync::Reporter, tokio_util::sync::CancellationToken) -> anyhow::Result<Outcome>,
+) -> ExitCode {
+    let style = Style::pick(out.json, out.quiet);
+    let ui = Ui::start(style, out.verbose);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let on_signal = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                stop.cancel();
+            }
+        })
+    };
+    let result = run(ui.reporter(), stop).await;
+    on_signal.abort();
+    let shown = ui.finish().await;
+    finish(result, style, &shown, verbs)
+}
+
+/// Prints how a command went and picks its exit status.
+fn finish(result: anyhow::Result<Outcome>, style: Style, shown: &HashSet<String>, verbs: (&str, &str)) -> ExitCode {
+    match result {
+        Err(e) if e.is::<public::Interrupted>() => {
             eprintln!("leech: interrupted; run the same command again to resume");
             ExitCode::from(INTERRUPTED)
         }
-        Some(Err(e)) => fail(e),
-        Some(Ok(o)) => {
+        Err(e) => {
+            if style == Style::Json {
+                println!("{}", serde_json::json!({"type": "error", "error": format!("{e:#}")}));
+            } else {
+                eprintln!("leech: {e:#}");
+            }
+            ExitCode::FAILURE
+        }
+        Ok(o) => {
             if style == Style::Json {
                 let mut v = serde_json::to_value(&o).unwrap_or_default();
                 v["type"] = "done".into();
                 println!("{v}");
             } else {
-                print_outcome(&o, &shown, style == Style::Quiet);
+                print_outcome(&o, shown, style == Style::Quiet, verbs);
             }
             if o.complete() {
                 ExitCode::SUCCESS
@@ -314,7 +461,7 @@ fn plural(n: u64, one: &str) -> String {
     }
 }
 
-fn print_outcome(o: &Outcome, shown: &HashSet<String>, quiet: bool) {
+fn print_outcome(o: &Outcome, shown: &HashSet<String>, quiet: bool, (verb, done): (&str, &str)) {
     for (path, why) in &o.failed {
         if !shown.contains(path) {
             eprintln!("failed: {path}: {why}");
@@ -329,15 +476,22 @@ fn print_outcome(o: &Outcome, shown: &HashSet<String>, quiet: bool) {
     let mut parts = Vec::new();
     if o.dry_run {
         parts.push(format!(
-            "would send {} ({})",
+            "would {verb} {} ({})",
             plural(o.files, "file"),
             units::bytes(o.bytes)
         ));
         if o.deleted > 0 {
             parts.push(format!("would delete {}", o.deleted));
         }
+    } else if verb == "share" {
+        parts.push(format!(
+            "shared {} ({}) for {}",
+            plural(o.files, "file"),
+            units::bytes(o.bytes),
+            units::seconds(o.seconds)
+        ));
     } else if o.files == 0 {
-        parts.push("nothing to send".to_string());
+        parts.push(format!("nothing to {verb}"));
     } else {
         let rate = if o.seconds >= 1.0 {
             format!(" at {}", units::rate((o.downloaded as f64 / o.seconds) as u64))
@@ -345,7 +499,7 @@ fn print_outcome(o: &Outcome, shown: &HashSet<String>, quiet: bool) {
             String::new()
         };
         parts.push(format!(
-            "sent {} ({}) in {}",
+            "{done} {} ({}) in {}",
             plural(o.files, "file"),
             units::bytes(o.bytes),
             units::seconds(o.seconds)
@@ -358,6 +512,9 @@ fn print_outcome(o: &Outcome, shown: &HashSet<String>, quiet: bool) {
         if o.deleted > 0 {
             parts.push(format!("deleted {}", o.deleted));
         }
+    }
+    if o.uploaded > 0 {
+        parts.push(format!("{} uploaded", units::bytes(o.uploaded)));
     }
     if o.unchanged > 0 {
         parts.push(format!("{} unchanged", o.unchanged));

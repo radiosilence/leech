@@ -66,7 +66,8 @@ pub enum RouteSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecvFile {
     pub path: RelPath,
-    pub mtime: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<Timestamp>,
     pub mode: u32,
 }
 
@@ -247,8 +248,11 @@ pub struct Snapshot {
     pub total: u64,
     pub downloaded: u64,
     pub uploaded: u64,
-    /// Bytes a second, smoothed.
+    /// Bytes a second received, smoothed.
     pub rate: u64,
+    /// Bytes a second sent, smoothed.
+    #[serde(default)]
+    pub upload_rate: u64,
     pub connections: u32,
     pub files_done: u64,
     pub files_total: u64,

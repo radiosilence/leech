@@ -31,6 +31,16 @@ pub fn location(current: &OsStr) -> Vec<CompletionCandidate> {
     out.into_iter().map(CompletionCandidate::new).collect()
 }
 
+/// Paths on this machine alone.
+pub fn local_path(current: &OsStr) -> Vec<CompletionCandidate> {
+    let Some(cur) = current.to_str() else {
+        return Vec::new();
+    };
+    let mut out = local(cur);
+    out.sort();
+    out.into_iter().map(CompletionCandidate::new).collect()
+}
+
 /// `path` as the directory it names a part of (with its slash) and the
 /// start of a name in it.
 fn split(path: &str) -> (&str, &str) {

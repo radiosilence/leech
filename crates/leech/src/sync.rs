@@ -95,6 +95,12 @@ pub enum Phase {
     Checking,
     Transferring,
     Finishing,
+    /// Asking peers for a public torrent's info dictionary.
+    Metadata,
+    /// Fetching a public torrent.
+    Downloading,
+    /// Serving a public torrent until interrupted.
+    Seeding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -136,6 +142,14 @@ pub enum Report {
     Warning {
         message: String,
     },
+    /// A public torrent being shared.
+    Shared {
+        magnet: String,
+        info_hash: String,
+        name: String,
+        bytes: u64,
+        files: u64,
+    },
     Retry {
         attempt: u32,
         retries: u32,
@@ -162,6 +176,13 @@ pub struct Outcome {
     pub dry_run: bool,
     pub attempts: u32,
     pub seconds: f64,
+    /// Bytes sent to other peers of a public torrent.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub uploaded: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Outcome {
@@ -731,7 +752,7 @@ impl Copy<'_> {
             .iter()
             .map(|e| RecvFile {
                 path: roots.dst_name(&e.path),
-                mtime: e.mtime,
+                mtime: Some(e.mtime),
                 mode: e.mode,
             })
             .collect();

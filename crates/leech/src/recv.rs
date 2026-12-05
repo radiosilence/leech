@@ -18,7 +18,7 @@ use base64::Engine as _;
 use leech_backend::{Backend, HandleCache, Kind, Local, ReadAt, RelPath};
 use leech_engine::tls::Pinned;
 use leech_engine::{
-    Bitfield, Event as TorrentEvent, FileStorage, Order, Session, Storage, Torrent, TorrentSpec, hash_piece,
+    Bitfield, Event as TorrentEvent, FileStorage, Order, PeerAddr, Session, Storage, Torrent, TorrentSpec, hash_piece,
 };
 use leech_torrent::Info;
 use sha2::Digest as _;
@@ -291,13 +291,31 @@ impl Receiving {
         self.session.shutdown();
     }
 
+    pub fn torrent(&self) -> &Torrent {
+        &self.torrent
+    }
+
     /// Stops fetching `pieces`, failing the files in them with `reason`.
     pub fn give_up(&self, pieces: Vec<u32>, reason: String) {
         let _ = self.give_up.send((pieces, reason));
     }
 }
 
-/// Starts fetching the torrent `info` (base64) into `root`.
+/// Where a receiving torrent gets its data.
+pub struct Swarm {
+    pub session: Session,
+    /// Addresses to dial.
+    pub peers: Vec<PeerAddr>,
+    pub connections_per_peer: usize,
+    /// Accept connections from peers not dialled.
+    pub accept_incoming: bool,
+    /// An ordinary public torrent: pieces rarest first, and uploaded to
+    /// other peers while downloading.
+    pub public: bool,
+}
+
+/// Starts fetching the torrent `info` (base64) into `root`, from the peer
+/// `net` describes.
 pub async fn receive(
     root: &str,
     info: &str,
@@ -310,7 +328,32 @@ pub async fn receive(
         .decode(info)
         .context("torrent info is not base64")?;
     let info = Arc::new(Info::from_bytes(&raw).context("torrent info")?);
-    let real: Vec<usize> = (0..info.files.len()).filter(|&f| !info.files[f].attr.pad).collect();
+    let setup = net::session(net, tls).await?;
+    let swarm = Swarm {
+        session: setup.session,
+        peers: setup.dial.iter().map(|(p, _)| p.clone()).collect(),
+        connections_per_peer: setup.dial.as_ref().map_or(1, |(_, n)| *n),
+        accept_incoming: setup.dial.is_none(),
+        public: false,
+    };
+    receive_from(root, info, files, swarm, events).await
+}
+
+/// The files of `info` that are received: padding and symlinks are not.
+pub fn received_files(info: &Info) -> impl Iterator<Item = usize> + '_ {
+    (0..info.files.len()).filter(|&f| !info.files[f].attr.pad && !info.files[f].attr.symlink)
+}
+
+/// Starts fetching `info` into `root` from `swarm`, the i-th of
+/// [`received_files`] going to `files[i]`.
+pub async fn receive_from(
+    root: &str,
+    info: Arc<Info>,
+    files: Vec<RecvFile>,
+    swarm: Swarm,
+    events: mpsc::UnboundedSender<Event>,
+) -> anyhow::Result<(Receiving, Started)> {
+    let real: Vec<usize> = received_files(&info).collect();
     anyhow::ensure!(
         real.len() == files.len(),
         "the torrent holds {} files but {} destinations were given",
@@ -345,21 +388,20 @@ pub async fn receive(
         })
         .collect();
     let storage = Arc::new(FileStorage::new(info.clone(), backend.clone(), paths, true));
-    let setup = net::session(net, tls).await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let mut spec = TorrentSpec::new(info.clone(), storage.clone(), checked.have.clone());
-    spec.order = Order::Sequential;
-    spec.upload = false;
-    spec.accept_incoming = setup.dial.is_none();
+    spec.order = if swarm.public {
+        Order::RarestFirst
+    } else {
+        Order::Sequential
+    };
+    spec.upload = swarm.public;
+    spec.accept_incoming = swarm.accept_incoming;
+    spec.connections_per_peer = swarm.connections_per_peer.max(1);
     spec.stall_timeout = Duration::from_secs(30);
     spec.events = Some(tx);
-    if let Some((_, connections)) = &setup.dial {
-        spec.connections_per_peer = *connections;
-    }
-    let torrent = setup.session.add(spec);
-    if let Some((peer, _)) = setup.dial {
-        torrent.add_peers([peer]);
-    }
+    let torrent = swarm.session.add(spec);
+    torrent.add_peers(swarm.peers);
 
     let tracked: Vec<Option<Tracked>> = (0..info.files.len())
         .map(|f| {
@@ -394,16 +436,20 @@ pub async fn receive(
         counted: checked.have.clone(),
     };
     tokio::spawn(finisher.run(rx, give_up_rx, cancel.clone(), result_tx));
+    let port = swarm
+        .accept_incoming
+        .then(|| swarm.session.local_addr().map(|a| a.port()))
+        .flatten();
     Ok((
         Receiving {
             torrent,
-            session: setup.session,
+            session: swarm.session,
             cancel,
             give_up,
             result,
         },
         Started {
-            port: setup.port,
+            port,
             have: have_bytes,
             total: info.payload_length(),
         },
@@ -547,6 +593,7 @@ impl Finisher {
             downloaded: s.downloaded,
             uploaded: s.uploaded,
             rate: s.peers.iter().map(|p| p.rate_down).sum(),
+            upload_rate: s.peers.iter().map(|p| p.rate_up).sum(),
             connections: s.peers.len() as u32,
             files_done: self.files_done,
             files_total: self.files.iter().flatten().count() as u64,
@@ -563,11 +610,18 @@ impl Finisher {
         }
         let (backend, storage) = (self.backend.clone(), self.storage.clone());
         let (dest, part, meta, in_place) = (t.dest.clone(), t.part.clone(), t.meta.clone(), t.in_place);
+        let empty = t.length == 0;
         let r = tokio::task::spawn_blocking(move || {
             storage.close(f);
             let at = if in_place { &dest } else { &part };
+            if empty {
+                // Nothing was written, so nothing is there yet.
+                backend.open_write(at)?.set_len(0)?;
+            }
             backend.set_mode(at, meta.mode & 0o7777)?;
-            backend.set_mtime(at, meta.mtime)?;
+            if let Some(t) = meta.mtime {
+                backend.set_mtime(at, t)?;
+            }
             if !in_place {
                 backend.rename(&part, &dest)?;
                 storage.set_path(f, Some(dest.clone()));

@@ -24,26 +24,36 @@ pub fn route(spec: &RouteSpec) -> anyhow::Result<Route> {
     })
 }
 
+/// Starts a session accepting peers at `config.listen`. A host without IPv6
+/// cannot bind `[::]`, so that falls back to IPv4 alone.
+pub async fn listen(config: SessionConfig) -> anyhow::Result<Session> {
+    let addr = config.listen.context("no address to listen on")?;
+    match Session::new(config.clone()).await {
+        Err(_) if addr.ip().is_unspecified() && addr.is_ipv6() => {
+            Session::new(SessionConfig {
+                listen: Some(SocketAddr::from(([0, 0, 0, 0], addr.port()))),
+                ..config
+            })
+            .await
+        }
+        other => other,
+    }
+    .with_context(|| format!("listening on {addr}"))
+}
+
 /// A session that listens or dials as `net` says, in `tls` if given.
 pub async fn session(net: &Net, tls: Option<&Pinned>) -> anyhow::Result<Setup> {
     let client = format!("leech {}", env!("CARGO_PKG_VERSION"));
     match net {
         Net::Listen { bind } => {
             let addr: SocketAddr = bind.parse().with_context(|| format!("bad listen address {bind}"))?;
-            let config = |listen| SessionConfig {
-                listen: Some(listen),
+            let session = listen(SessionConfig {
+                listen: Some(addr),
                 tls_server: tls.map(|p| p.server.clone()),
-                client: client.clone(),
+                client,
                 ..SessionConfig::default()
-            };
-            let session = match Session::new(config(addr)).await {
-                // A host without IPv6 cannot bind `[::]`; listen on IPv4 alone.
-                Err(_) if addr.ip().is_unspecified() && addr.is_ipv6() => {
-                    Session::new(config(SocketAddr::from(([0, 0, 0, 0], addr.port())))).await
-                }
-                other => other,
-            }
-            .with_context(|| format!("listening on {bind}"))?;
+            })
+            .await?;
             let port = session.local_addr().map(|a| a.port());
             Ok(Setup {
                 session,

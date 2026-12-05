@@ -220,3 +220,65 @@ fn a_host_that_cannot_be_reached_is_an_error() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("Connection refused"), "{}", stderr(&o));
 }
+
+/// Kills a background leech when the test ends, however it ends.
+struct Background(std::process::Child);
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn shares_and_gets_a_public_torrent() {
+    use std::io::{BufRead, BufReader};
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    tree(&src);
+    let torrent = t.path().join("src.torrent");
+    let mut share = Background(
+        leech(t.path())
+            .args(["share", "--no-dht", "--addr", "127.0.0.1", "--torrent"])
+            .arg(&torrent)
+            .arg(&src)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut magnet = String::new();
+    BufReader::new(share.0.stdout.take().unwrap())
+        .read_line(&mut magnet)
+        .unwrap();
+    let magnet = magnet.trim();
+    assert!(magnet.starts_with("magnet:?xt=urn:btih:"), "{magnet:?}");
+    let port = magnet.rsplit(':').next().unwrap();
+
+    // A torrent holds neither symlinks, empty directories nor permissions
+    // beyond the executable bit (files get the umask's); the rest arrives as
+    // it was.
+    let out = t.path().join("out");
+    run(leech(t.path()).args(["get", "--no-dht", magnet]).arg(&out));
+    fs::remove_file(src.join("link")).unwrap();
+    fs::remove_dir(src.join("empty")).unwrap();
+    fs::set_permissions(src.join("sub/mid.bin"), fs::Permissions::from_mode(0o644)).unwrap();
+    same(&src, &out.join("src"));
+
+    let again = t.path().join("again");
+    run(leech(t.path())
+        .args(["get", "--no-dht", "--peer", &format!("127.0.0.1:{port}")])
+        .arg(&torrent)
+        .arg(&again));
+    same(&src, &again.join("src"));
+
+    // Everything is already there: nothing crosses the network.
+    let o = run(leech(t.path()).args(["get", "--json", "--no-dht", magnet]).arg(&out));
+    let done: serde_json::Value = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "done")
+        .unwrap();
+    assert_eq!(done["downloaded"], 0, "{done}");
+}

@@ -1,6 +1,6 @@
 # leech
 
-Copies files between machines the way `rsync` does, but moves the data as a private BitTorrent transfer over several TCP connections. SSH only starts `leech serve` on the far end and carries a short control exchange.
+Copies files between machines the way `rsync` does, but moves the data as a private BitTorrent transfer over several TCP connections. SSH only starts `leech serve` on the far end and carries a short control exchange. The same engine shares and fetches public torrents, with the DHT and magnet links.
 
 ```sh
 leech photos/ box:backup/photos      # push the contents of photos/
@@ -58,6 +58,21 @@ The host always listens and the machine running `leech` always connects, so only
 On a terminal, progress is a few lines redrawn in place: hashing, checking what the receiver already has, then copying with its rate, time left and connections. `-v` lists each file as it completes; `-q` prints only errors. Sizes are decimal (1 MB = 1000 kB).
 
 `--json` prints one JSON object per line on stdout instead: phases, the plan, progress events from either side, and a final `{"type":"done",…}` or `{"type":"error",…}`.
+
+## Public torrents
+
+```sh
+leech share ~/photos                     # print a magnet link, then seed until ctrl-c
+leech get 'magnet:?xt=urn:btih:…' ~/in    # fetch it (or an info hash, or a .torrent file)
+```
+
+`share` hashes a file or directory into an ordinary torrent that any BitTorrent client can fetch, prints its magnet link on stdout and seeds it, announcing it on the DHT. `--addr HOST` puts this machine's address in the magnet link, so it works without the DHT (on a LAN, say), and `--torrent FILE` writes a .torrent file as well. `--exclude` works as for copies.
+
+`get` finds peers through the DHT, the magnet link's addresses and `--peer HOST:PORT`, fetches the torrent's contents from them, and fetches the data rarest piece first while sharing what it has. Files go through part files and are checked against what is already there, as with copies, so running `get` again resumes. `--seed` keeps sharing once it is complete. With `--proxy`, peer connections go through the proxy and nothing listens for incoming ones; the DHT's UDP traffic does not go through it, so add `--no-dht` to keep everything on the proxy.
+
+A torrent holds files and their modification times and executable bits. It cannot hold symlinks, empty directories or other permission bits, so `share` leaves symlinks out and `get` gives files the permissions the umask allows. Paths in a fetched torrent are checked so that none can reach outside the destination.
+
+`--port` fixes the port peers connect to; `--no-dht` leaves the DHT out. Peers behind NAT reach a sharing machine only if its port is forwarded.
 
 ## Other commands
 

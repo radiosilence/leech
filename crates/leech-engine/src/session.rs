@@ -17,6 +17,7 @@ use crate::wire::Handshake;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 pub struct SessionConfig {
     /// Address to accept peers on; `None` to only connect out.
     pub listen: Option<SocketAddr>,

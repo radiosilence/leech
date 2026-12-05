@@ -6,7 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use anyhow::Context;
 use leech_backend::{Backend, Kind, Local, RelPath, walk_filtered};
@@ -176,35 +175,14 @@ impl Worker {
         let backend = Arc::new(Local::new(expand(root)));
         let progress = Arc::new(Progress::default());
         self.state.lock().await.building = Some(progress.clone());
-        let report = {
-            let (progress, events) = (progress.clone(), self.events.clone());
-            move || {
-                let _ = events.send(Event::Hashing {
-                    done: progress.hashed.load(Ordering::Relaxed) + progress.cached.load(Ordering::Relaxed),
-                    total: progress.total.load(Ordering::Relaxed),
-                    cached: progress.cached.load(Ordering::Relaxed),
-                });
-            }
-        };
-        let ticker = {
-            let report = report.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(250));
-                loop {
-                    tick.tick().await;
-                    report();
-                }
-            })
-        };
-        let result = {
-            let progress = progress.clone();
-            tokio::task::spawn_blocking(move || send::build(backend, &files, &progress)).await
-        };
-        ticker.abort();
-        report();
+        let events = self.events.clone();
+        let result = send::build_reporting(backend, files, send::private_options(), progress, move |e| {
+            let _ = events.send(e);
+        })
+        .await;
         let mut st = self.state.lock().await;
         st.building = None;
-        let (prepared, built) = result??;
+        let (prepared, built) = result?;
         st.prepared = Some(prepared);
         reply(built)
     }

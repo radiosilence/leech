@@ -47,10 +47,15 @@ impl Source for BackendSource<'_> {
     }
 }
 
-/// Hashes `files` below `backend`'s root into a private torrent. Files that
-/// are gone, are no longer regular files, or cannot be read in full are
-/// left out and reported.
-pub fn build(backend: Arc<Local>, files: &[RelPath], progress: &Progress) -> io::Result<(Prepared, BuildReply)> {
+/// Hashes `files` below `backend`'s root into a torrent made with `opts`.
+/// Files that are gone, are no longer regular files, or cannot be read in
+/// full are left out and reported.
+pub fn build(
+    backend: Arc<Local>,
+    files: &[RelPath],
+    opts: &Options,
+    progress: &Progress,
+) -> io::Result<(Prepared, BuildReply)> {
     let cache = HashCache::open();
     let mut files = files.to_vec();
     let mut skipped = Vec::new();
@@ -61,7 +66,7 @@ pub fn build(backend: Arc<Local>, files: &[RelPath], progress: &Progress) -> io:
         let mut gone = Vec::new();
         for path in &files {
             match backend.stat(path) {
-                Ok(Some(m)) if m.kind == Kind::File && m.size > 0 => {
+                Ok(Some(m)) if m.kind == Kind::File => {
                     sources.push(SourceFile {
                         path: path.components().map(str::to_string).collect(),
                         length: m.size,
@@ -79,7 +84,7 @@ pub fn build(backend: Arc<Local>, files: &[RelPath], progress: &Progress) -> io:
                     });
                     paths.push(path.clone());
                 }
-                Ok(Some(_)) => gone.push((path.clone(), "no longer a regular file with content".to_string())),
+                Ok(Some(_)) => gone.push((path.clone(), "no longer a regular file".to_string())),
                 Ok(None) => gone.push((path.clone(), "vanished before it could be sent".to_string())),
                 Err(e) => gone.push((path.clone(), e.to_string())),
             }
@@ -92,9 +97,9 @@ pub fn build(backend: Arc<Local>, files: &[RelPath], progress: &Progress) -> io:
                 "none of the files could be read",
             ));
         }
-        let mut opts = Options::new("leech");
-        opts.private = true;
-        opts.nonce = Some(rand::random());
+        if sources.iter().all(|s| s.length == 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "every file is empty"));
+        }
         let src = BackendSource {
             backend: &*backend,
             paths: &paths,
@@ -105,7 +110,7 @@ pub fn build(backend: Arc<Local>, files: &[RelPath], progress: &Progress) -> io:
         progress.cached.store(0, std::sync::atomic::Ordering::Relaxed);
         let result = create::build(
             &sources,
-            &opts,
+            opts,
             &src,
             cache.as_ref().map(|c| c as &dyn PieceCache),
             progress,
@@ -135,6 +140,55 @@ pub fn build(backend: Arc<Local>, files: &[RelPath], progress: &Progress) -> io:
         };
         return Ok((Prepared { info, storage }, reply));
     }
+}
+
+/// Options for the private torrent of a transfer between two leech
+/// instances: a random nonce keeps its info hash from being guessed.
+pub fn private_options() -> Options {
+    let mut opts = Options::new("leech");
+    opts.private = true;
+    opts.nonce = Some(rand::random());
+    opts
+}
+
+/// [`build`] on a blocking thread, passing its progress to `report` four
+/// times a second and once at the end.
+pub async fn build_reporting(
+    backend: Arc<Local>,
+    files: Vec<RelPath>,
+    opts: Options,
+    progress: Arc<Progress>,
+    report: impl Fn(Event) + Send + Sync + 'static,
+) -> anyhow::Result<(Prepared, BuildReply)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let report = {
+        let progress = progress.clone();
+        Arc::new(move || {
+            let (hashed, cached) = (progress.hashed.load(Relaxed), progress.cached.load(Relaxed));
+            report(Event::Hashing {
+                done: hashed + cached,
+                total: progress.total.load(Relaxed),
+                cached,
+            });
+        })
+    };
+    let ticker = {
+        let report = report.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tick.tick().await;
+                report();
+            }
+        })
+    };
+    let result = {
+        let progress = progress.clone();
+        tokio::task::spawn_blocking(move || build(backend, &files, &opts, &progress)).await
+    };
+    ticker.abort();
+    report();
+    Ok(result??)
 }
 
 pub struct Sending {

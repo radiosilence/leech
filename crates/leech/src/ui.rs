@@ -77,6 +77,9 @@ struct View {
     waiting: Option<String>,
     shown_failed: HashSet<String>,
     logs: Vec<String>,
+    /// Output for stdout, held while stdout and the status lines share a
+    /// terminal so the two do not tear each other.
+    outs: Vec<String>,
     drawn: usize,
     last_plain: Instant,
     last_plain_line: String,
@@ -117,6 +120,7 @@ impl View {
             waiting: None,
             shown_failed: HashSet::new(),
             logs: Vec::new(),
+            outs: Vec::new(),
             drawn: 0,
             last_plain: Instant::now(),
             last_plain_line: String::new(),
@@ -152,6 +156,15 @@ impl View {
             Style::Tty => self.logs.push(line),
             Style::Plain | Style::Quiet => eprintln!("{line}"),
             Style::Json => {}
+        }
+    }
+
+    /// Prints `line` on stdout: output, not progress.
+    fn print(&mut self, line: String) {
+        if self.style == Style::Tty && std::io::stdout().is_terminal() {
+            self.outs.push(line);
+        } else {
+            println!("{line}");
         }
     }
 
@@ -206,7 +219,7 @@ impl View {
                 } else {
                     String::new()
                 };
-                println!("{what:<8} {size:>9}  {path}");
+                self.print(format!("{what:<8} {size:>9}  {path}"));
             }
             Report::Event { event, .. } => match event {
                 Event::Hashing { done, total, cached } => self.hashing = (done, total, cached),
@@ -247,6 +260,7 @@ impl View {
                 }
             }
             Report::Warning { message } => self.warn(&message),
+            Report::Shared { magnet, .. } => self.print(magnet),
             Report::Retry {
                 attempt,
                 retries,
@@ -286,7 +300,22 @@ impl View {
                     format!("{} / {} already here", units::bytes(done), units::bytes(total)),
                 )]
             }
-            Phase::Transferring => {
+            Phase::Metadata => vec![("metadata", None, "asking peers what the torrent holds".into())],
+            Phase::Seeding => {
+                let s = &self.snap;
+                vec![(
+                    "seeding",
+                    None,
+                    format!(
+                        "{} {}  {} sent  {}",
+                        s.connections,
+                        if s.connections == 1 { "peer" } else { "peers" },
+                        units::bytes(s.uploaded),
+                        units::rate(s.upload_rate)
+                    ),
+                )]
+            }
+            Phase::Transferring | Phase::Downloading => {
                 let s = &self.snap;
                 let eta = match (s.total.saturating_sub(s.verified), s.rate) {
                     (0, _) => "0s".to_string(),
@@ -295,7 +324,11 @@ impl View {
                 };
                 let mut lines = vec![
                     (
-                        "copying",
+                        if phase == Phase::Downloading {
+                            "getting"
+                        } else {
+                            "copying"
+                        },
                         Some((s.verified, s.total)),
                         format!(
                             "{} / {}  {}  eta {eta}  {} conn",
@@ -352,6 +385,14 @@ impl View {
         let _ = queue!(err, terminal::Clear(terminal::ClearType::FromCursorDown));
         for l in self.logs.drain(..) {
             let _ = writeln!(err, "{l}");
+        }
+        if !self.outs.is_empty() {
+            let _ = err.flush();
+            let mut out = std::io::stdout().lock();
+            for l in self.outs.drain(..) {
+                let _ = writeln!(out, "{l}");
+            }
+            let _ = out.flush();
         }
         let lines = self.status();
         for (label, bar, rest) in &lines {

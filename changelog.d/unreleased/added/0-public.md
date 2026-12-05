@@ -1,0 +1,1 @@
+- **Public torrents.** `leech share` hashes a file or directory into an ordinary torrent, prints its magnet link and seeds it on the DHT; `leech get` fetches a magnet link, info hash or .torrent file, resuming and checking against what is already there like a copy, and `--seed` keeps sharing it.
