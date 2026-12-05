@@ -123,6 +123,9 @@ pub enum Request {
     Seed {
         net: Net,
         tls: Option<String>,
+        /// Bytes a second to hold the transfer to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
     },
     /// Fetches the torrent `info` (base64) into `root`, the i-th file of the
     /// torrent (padding aside) going to `files[i]`.
@@ -132,6 +135,8 @@ pub enum Request {
         files: Vec<RecvFile>,
         net: Net,
         tls: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
     },
     /// Resolves when the transfer `receive` started is over.
     Wait,

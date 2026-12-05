@@ -440,6 +440,9 @@ impl Conn {
                     return Ok(());
                 }
                 let len = block.len() as u64;
+                if let Some(l) = &t.limit {
+                    l.take(len).await;
+                }
                 data.send(Message::Piece {
                     piece: b.piece,
                     offset: b.offset,
@@ -461,6 +464,11 @@ impl Conn {
             len: data.len() as u32,
         };
         let len = data.len() as u64;
+        // Waiting here stops the connection being read, so TCP slows the
+        // sender down rather than data piling up.
+        if let Some(l) = self.t.limit.clone() {
+            l.take(len).await;
+        }
         self.outstanding.remove(&b);
         self.counters
             .outstanding

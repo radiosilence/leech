@@ -9,6 +9,7 @@
 mod bitfield;
 pub mod dht;
 pub mod ext;
+mod limit;
 pub mod metadata;
 mod peer;
 pub mod picker;
@@ -21,6 +22,7 @@ pub mod wire;
 
 pub use bitfield::Bitfield;
 pub use dht::Dht;
+pub use limit::RateLimit;
 pub use picker::{ConnId, Order};
 pub use session::{Session, SessionConfig, new_peer_id};
 pub use storage::{FileStorage, MemStorage, Storage, hash_piece};

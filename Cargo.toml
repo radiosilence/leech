@@ -31,8 +31,8 @@ tracing = "0.1.44"
 
 [profile.release]
 strip = true
-lto = "thin"
-codegen-units = 16
+lto = "fat"
+codegen-units = 1
 
 [profile.dev]
 debug = "line-tables-only"

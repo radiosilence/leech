@@ -38,6 +38,8 @@ pub struct TorrentSpec {
     /// long is closed (and, for a known address, opened again).
     pub stall_timeout: Duration,
     pub events: Option<mpsc::UnboundedSender<Event>>,
+    /// Holds the data sent and received, together, to a rate.
+    pub limit: Option<Arc<crate::RateLimit>>,
 }
 
 impl TorrentSpec {
@@ -53,6 +55,7 @@ impl TorrentSpec {
             accept_incoming: true,
             stall_timeout: Duration::from_secs(30),
             events: None,
+            limit: None,
         }
     }
 }
@@ -193,6 +196,7 @@ pub(crate) struct TorrentShared {
     pub upload: bool,
     pub accept_incoming: bool,
     pub stall_timeout: Duration,
+    pub limit: Option<Arc<crate::RateLimit>>,
     pub state: Mutex<State>,
     events: Option<mpsc::UnboundedSender<Event>>,
     pub downloaded: AtomicU64,
@@ -243,6 +247,7 @@ impl Torrent {
             upload: spec.upload,
             accept_incoming: spec.accept_incoming,
             stall_timeout: spec.stall_timeout,
+            limit: spec.limit,
             state: Mutex::new(State {
                 picker,
                 peers: HashMap::new(),

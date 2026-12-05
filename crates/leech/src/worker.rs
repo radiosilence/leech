@@ -99,11 +99,12 @@ impl Worker {
                 reply(tokio::task::spawn_blocking(move || manifest(root, &filter)).await?)
             }
             Request::Build { root, files } => self.build(&root, files).await,
-            Request::Seed { net, tls } => {
+            Request::Seed { net, tls, limit } => {
                 let pinned = self.pinned(tls.as_deref())?;
                 let mut st = self.state.lock().await;
                 let prepared = st.prepared.as_ref().context("nothing has been built to send")?;
-                let (sending, started) = send::seed(prepared, &net, pinned.as_ref(), self.events.clone()).await?;
+                let (sending, started) =
+                    send::seed(prepared, &net, pinned.as_ref(), limit, self.events.clone()).await?;
                 if let Some(old) = st.sending.replace(sending) {
                     old.stop();
                 }
@@ -115,11 +116,12 @@ impl Worker {
                 files,
                 net,
                 tls,
+                limit,
             } => {
                 let pinned = self.pinned(tls.as_deref())?;
                 self.state.lock().await.stopped = false;
                 let (receiving, started) =
-                    recv::receive(&root, &info, files, &net, pinned.as_ref(), self.events.clone()).await?;
+                    recv::receive(&root, &info, files, &net, pinned.as_ref(), limit, self.events.clone()).await?;
                 let mut st = self.state.lock().await;
                 if st.stopped {
                     receiving.stop();

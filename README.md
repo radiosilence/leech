@@ -53,6 +53,8 @@ The host always listens and the machine running `leech` always connects, so only
 
 `--proxy socks5://host:port` or `http://host:port` (or `LEECH_PROXY`) makes the data connections through a proxy. Host names are passed to the proxy unresolved, so a rule-based proxy such as sbr can route by domain.
 
+`--limit RATE` holds the data, both directions together, to a rate: `2M` or `500k` in bytes a second, or `20mbit` in bits, to leave room for others on a shared link. Received data is held back by reading the connections more slowly, so TCP slows the sender rather than data being thrown away. `share` and `get` take it too.
+
 `-e`/`--rsh` (or `LEECH_RSH`) sets the remote shell, with its options: `-e 'ssh -p 2222'`.
 
 ## Output

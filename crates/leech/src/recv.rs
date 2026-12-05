@@ -312,6 +312,8 @@ pub struct Swarm {
     /// An ordinary public torrent: pieces rarest first, and uploaded to
     /// other peers while downloading.
     pub public: bool,
+    /// Bytes a second to hold the transfer to.
+    pub limit: Option<u64>,
 }
 
 /// Starts fetching the torrent `info` (base64) into `root`, from the peer
@@ -322,6 +324,7 @@ pub async fn receive(
     files: Vec<RecvFile>,
     net: &Net,
     tls: Option<&Pinned>,
+    limit: Option<u64>,
     events: mpsc::UnboundedSender<Event>,
 ) -> anyhow::Result<(Receiving, Started)> {
     let raw = base64::engine::general_purpose::STANDARD
@@ -335,6 +338,7 @@ pub async fn receive(
         connections_per_peer: setup.dial.as_ref().map_or(1, |(_, n)| *n),
         accept_incoming: setup.dial.is_none(),
         public: false,
+        limit,
     };
     receive_from(root, info, files, swarm, events).await
 }
@@ -400,6 +404,7 @@ pub async fn receive_from(
     spec.connections_per_peer = swarm.connections_per_peer.max(1);
     spec.stall_timeout = Duration::from_secs(30);
     spec.events = Some(tx);
+    spec.limit = swarm.limit.map(|r| Arc::new(leech_engine::RateLimit::new(r)));
     let torrent = swarm.session.add(spec);
     torrent.add_peers(swarm.peers);
 

@@ -53,6 +53,8 @@ pub struct Options {
     pub remote_leech: Option<String>,
     /// Keep a leech installed on the host for next time.
     pub keep_remote: bool,
+    /// Bytes a second to hold the data to.
+    pub limit: Option<u64>,
     pub retries: u32,
     /// An attempt that moves no data for this long is started again.
     pub stall: Duration,
@@ -74,6 +76,7 @@ impl Default for Options {
             connect: None,
             remote_leech: None,
             keep_remote: true,
+            limit: None,
             retries: 5,
             stall: Duration::from_secs(120),
         }
@@ -809,6 +812,7 @@ impl Copy<'_> {
             files: files.clone(),
             net,
             tls,
+            limit: self.opts.limit,
         };
         let listen = |tunnel: bool| Net::Listen {
             bind: if tunnel {
@@ -834,6 +838,7 @@ impl Copy<'_> {
                             connections,
                         },
                         tls: None,
+                        limit: self.opts.limit,
                     })
                     .await?;
             }
@@ -843,6 +848,7 @@ impl Copy<'_> {
                         .get(Request::Seed {
                             net: listen(*tunnel),
                             tls: tls(dh),
+                            limit: self.opts.limit,
                         })
                         .await?,
                 )?;
@@ -865,6 +871,7 @@ impl Copy<'_> {
                             connections,
                         },
                         tls: tls(dh),
+                        limit: self.opts.limit,
                     })
                     .await?;
             }

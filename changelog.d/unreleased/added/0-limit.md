@@ -1,0 +1,1 @@
+- **Rate limit.** `--limit RATE` (`2M`, `500k`, `20mbit`) holds a copy, share or fetch to a rate, sent and received together, for shared links.

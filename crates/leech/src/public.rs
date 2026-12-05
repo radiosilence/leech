@@ -41,6 +41,8 @@ pub struct Swarming {
     /// Accept peers on this port (0: any).
     pub port: u16,
     pub dht: bool,
+    /// Bytes a second to hold the data, sent and received, to.
+    pub limit: Option<u64>,
 }
 
 pub struct ShareOptions {
@@ -137,8 +139,10 @@ fn snapshot(torrent: &Torrent, files: u64) -> Snapshot {
 }
 
 /// Serves a complete torrent until `stop`, returning the bytes sent.
+#[allow(clippy::too_many_arguments)]
 async fn seed(
     session: &Session,
+    limit: Option<u64>,
     info: Arc<Info>,
     storage: Arc<FileStorage>,
     dht: Option<&Dht>,
@@ -150,6 +154,7 @@ async fn seed(
     let n = info.num_pieces();
     let mut spec = TorrentSpec::new(info, storage, Bitfield::full(n));
     spec.events = Some(tx);
+    spec.limit = limit.map(|r| Arc::new(leech_engine::RateLimit::new(r)));
     let torrent = session.add(spec);
     let port = session.local_addr().map(|a| a.port());
     if let Some(d) = dht {
@@ -252,6 +257,7 @@ pub async fn share(opts: &ShareOptions, report: &Reporter, stop: CancellationTok
     });
     let uploaded = seed(
         &session,
+        opts.swarm.limit,
         info.clone(),
         prepared.storage,
         dht.as_ref(),
@@ -525,6 +531,7 @@ pub async fn get(opts: &GetOptions, report: &Reporter, stop: CancellationToken) 
         connections_per_peer: 1,
         accept_incoming: listening,
         public: true,
+        limit: opts.swarm.limit,
     };
     let (receiving, _) = recv::receive_from(&opts.dest, info.clone(), files, swarm, events).await?;
     let torrent = receiving.torrent().clone();
@@ -555,7 +562,17 @@ pub async fn get(opts: &GetOptions, report: &Reporter, stop: CancellationToken) 
             paths[f] = Some(dest);
         }
         let storage = Arc::new(FileStorage::new(info.clone(), backend, paths, false));
-        uploaded += seed(&session, info.clone(), storage, dht.as_ref(), count, report, &stop).await;
+        uploaded += seed(
+            &session,
+            opts.swarm.limit,
+            info.clone(),
+            storage,
+            dht.as_ref(),
+            count,
+            report,
+            &stop,
+        )
+        .await;
     } else if opts.seed {
         report(Report::Warning {
             message: "not seeding: the torrent is incomplete".into(),

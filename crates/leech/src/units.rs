@@ -48,9 +48,52 @@ pub fn duration(secs: u64) -> String {
     }
 }
 
+/// A rate in bytes a second from `2M`, `500k`, `1.5G` (bytes, decimal) or
+/// `20mbit`, `800kbit` (bits).
+pub fn parse_rate(s: &str) -> Result<u64, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let t = t.strip_suffix("/s").unwrap_or(&t);
+    let (num, bits) = match t.strip_suffix("bit").or_else(|| t.strip_suffix("bps")) {
+        Some(n) => (n, true),
+        None => (t.strip_suffix('b').unwrap_or(t), false),
+    };
+    let split = num
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(num.len());
+    let (digits, unit) = num.split_at(split);
+    let scale = match unit {
+        "" => 1.0,
+        "k" => 1e3,
+        "m" => 1e6,
+        "g" => 1e9,
+        _ => return Err(format!("{s:?}: not a rate (try 2M, 500k or 20mbit)")),
+    };
+    let n: f64 = digits
+        .parse()
+        .map_err(|_| format!("{s:?}: not a rate (try 2M, 500k or 20mbit)"))?;
+    let bytes = n * scale / if bits { 8.0 } else { 1.0 };
+    if bytes < 1.0 {
+        return Err(format!("{s:?}: too slow to be useful"));
+    }
+    Ok(bytes as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_rates() {
+        assert_eq!(parse_rate("2M"), Ok(2_000_000));
+        assert_eq!(parse_rate("500k"), Ok(500_000));
+        assert_eq!(parse_rate("1.5GB"), Ok(1_500_000_000));
+        assert_eq!(parse_rate("20mbit"), Ok(2_500_000));
+        assert_eq!(parse_rate("800Kbps"), Ok(100_000));
+        assert_eq!(parse_rate("1000"), Ok(1000));
+        assert_eq!(parse_rate("2MB/s"), Ok(2_000_000));
+        assert!(parse_rate("fast").is_err());
+        assert!(parse_rate("2x").is_err());
+    }
 
     #[test]
     fn formats() {

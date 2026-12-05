@@ -139,6 +139,10 @@ struct NetArgs {
     /// installed).
     #[arg(long, value_name = "PATH")]
     remote_leech: Option<String>,
+    /// Hold the data, sent and received together, to RATE: bytes a second
+    /// like 2M or 500k, or bits like 20mbit. Kind to a shared link.
+    #[arg(long, value_name = "RATE", value_parser = units::parse_rate)]
+    limit: Option<u64>,
     /// Remove a leech installed on the host when done, rather than keeping
     /// it in the host's cache for next time.
     #[arg(long)]
@@ -170,6 +174,10 @@ struct SwarmArgs {
     /// command line.
     #[arg(long)]
     no_dht: bool,
+    /// Hold the data, sent and received together, to RATE: bytes a second
+    /// like 2M or 500k, or bits like 20mbit. Kind to a shared link.
+    #[arg(long, value_name = "RATE", value_parser = units::parse_rate)]
+    limit: Option<u64>,
 }
 
 impl SwarmArgs {
@@ -177,6 +185,7 @@ impl SwarmArgs {
         public::Swarming {
             port: self.port,
             dht: !self.no_dht,
+            limit: self.limit,
         }
     }
 }
@@ -389,6 +398,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
         connect: a.net.connect,
         remote_leech: a.net.remote_leech,
         keep_remote: !a.net.no_keep,
+        limit: a.net.limit,
         retries: a.retries,
         stall: Duration::from_secs(a.net.stall.max(5)),
     };

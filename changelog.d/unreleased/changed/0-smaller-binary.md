@@ -1,0 +1,1 @@
+- **Smaller binary.** Release builds use full link-time optimisation: the static Linux binary is about 9.5 MB, 4 MB gzipped, as it is sent to a host.

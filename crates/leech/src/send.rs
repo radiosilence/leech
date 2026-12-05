@@ -208,6 +208,7 @@ pub async fn seed(
     prepared: &Prepared,
     net: &Net,
     tls: Option<&Pinned>,
+    limit: Option<u64>,
     events: mpsc::UnboundedSender<Event>,
 ) -> anyhow::Result<(Sending, Started)> {
     let setup = net::session(net, tls).await?;
@@ -219,6 +220,7 @@ pub async fn seed(
     spec.accept_incoming = setup.dial.is_none();
     spec.stall_timeout = Duration::from_secs(30);
     spec.events = Some(tx);
+    spec.limit = limit.map(|r| Arc::new(leech_engine::RateLimit::new(r)));
     if let Some((_, connections)) = &setup.dial {
         spec.connections_per_peer = *connections;
     }
