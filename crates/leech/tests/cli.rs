@@ -818,7 +818,11 @@ fn shares_and_gets_a_public_torrent() {
     want.extend((10..20).map(|i| format!("src/sub/f{i}.txt")));
     want.push("src/sub/f1.txt".into());
     want.sort();
-    assert_eq!(files(&picked), want);
+    let mut kept = want.clone();
+    kept.insert(0, "src/.leech-pick".into());
+    assert_eq!(files(&picked), kept);
+    // The directory made only for a neighbour's part file is gone too.
+    assert!(!picked.join("src/sub/deep").exists());
     for f in &want {
         assert_eq!(
             fs::read(picked.join(f)).unwrap(),
@@ -835,6 +839,30 @@ fn shares_and_gets_a_public_torrent() {
         .find(|v| v["type"] == "done")
         .unwrap();
     assert_eq!(done["downloaded"], 0, "{done}");
+
+    // A finished pick, fetched again with no peer to be had, is found
+    // complete where it is.
+    drop(share);
+    let o = run(leech(t.path())
+        .args([
+            "get",
+            "--json",
+            "--no-dht",
+            "--pick",
+            "sub/f1*.txt",
+            "--pick",
+            "/big.bin",
+        ])
+        .arg(&torrent)
+        .arg(&picked)
+        .args(["--peer", &format!("127.0.0.1:{port}")]));
+    let done: serde_json::Value = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "done")
+        .unwrap();
+    assert_eq!(done["downloaded"], 0, "{done}");
+    assert_eq!(files(&picked), kept);
 }
 
 #[test]

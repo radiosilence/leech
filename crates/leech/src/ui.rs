@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::style::Stylize;
@@ -49,6 +50,8 @@ enum Msg {
 
 pub struct Ui {
     style: Style,
+    /// Closes an open checklist.
+    closing: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<Msg>,
     task: tokio::task::JoinHandle<HashSet<String>>,
 }
@@ -56,10 +59,12 @@ pub struct Ui {
 impl Ui {
     pub fn start(style: Style, verbose: bool) -> Ui {
         let (tx, rx) = mpsc::unbounded_channel();
+        let closing = Arc::new(AtomicBool::new(false));
         Ui {
             style,
+            closing: closing.clone(),
             tx,
-            task: tokio::spawn(View::new(style, verbose).run(rx)),
+            task: tokio::spawn(View::new(style, verbose, closing).run(rx)),
         }
     }
 
@@ -70,9 +75,10 @@ impl Ui {
         })
     }
 
-    /// Shows `--pick`'s checklist, on a terminal only.
+    /// Shows `--pick`'s checklist, when both stderr and stdin are a
+    /// terminal.
     pub fn chooser(&self) -> Option<Chooser> {
-        if self.style != Style::Tty {
+        if self.style != Style::Tty || !std::io::stdin().is_terminal() {
             return None;
         }
         let tx = self.tx.clone();
@@ -85,6 +91,7 @@ impl Ui {
 
     /// Clears the display, returning the paths whose failure it showed.
     pub async fn finish(self) -> HashSet<String> {
+        self.closing.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Msg::Finish);
         self.task.await.unwrap_or_default()
     }
@@ -92,6 +99,7 @@ impl Ui {
 
 struct View {
     style: Style,
+    closing: Arc<AtomicBool>,
     verbose: bool,
     phase: Option<Phase>,
     hashing: (u64, u64, u64),
@@ -132,9 +140,10 @@ fn percent(done: u64, total: u64) -> u64 {
 type Status = (&'static str, Option<(u64, u64)>, String);
 
 impl View {
-    fn new(style: Style, verbose: bool) -> View {
+    fn new(style: Style, verbose: bool, closing: Arc<AtomicBool>) -> View {
         View {
             style,
+            closing,
             verbose,
             phase: None,
             hashing: (0, 0, 0),
@@ -184,7 +193,8 @@ impl View {
         let phase = self.phase.take();
         self.draw_tty();
         self.phase = phase;
-        let r = tokio::task::spawn_blocking(move || checklist::run(items)).await;
+        let closing = self.closing.clone();
+        let r = tokio::task::spawn_blocking(move || checklist::run(items, &closing)).await;
         Ok(r??)
     }
 

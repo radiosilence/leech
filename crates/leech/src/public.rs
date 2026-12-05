@@ -156,10 +156,14 @@ async fn seed(
     stop: &CancellationToken,
 ) -> u64 {
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let missing: Vec<u32> = (0..info.num_pieces()).filter(|&p| !have.get(p)).collect();
     let mut spec = TorrentSpec::new(info, storage, have);
     spec.events = Some(tx);
     spec.limit = limit.map(|r| Arc::new(leech_engine::RateLimit::new(r)));
     let torrent = session.add(spec);
+    // Pieces it lacks (those of a pick shared with files left out) are not
+    // fetched while seeding.
+    torrent.unwant(missing);
     let port = session.local_addr().map(|a| a.port());
     if let Some(d) = dht {
         d.feed(torrent.clone(), port);
@@ -537,7 +541,13 @@ pub async fn get(
     };
     let files = destinations(&info)?;
     let files = match &opts.pick {
-        Some(pick) => picked(&info, files, pick, chooser.as_ref()).await?,
+        Some(pick) => tokio::select! {
+            r = picked(&info, files, pick, chooser.as_ref()) => r?,
+            _ = stop.cancelled() => {
+                session.shutdown();
+                return Err(Interrupted.into());
+            }
+        },
         None => files.into_iter().map(Some).collect(),
     };
     let count = files.iter().flatten().count() as u64;

@@ -5,6 +5,8 @@
 //! the terminal's alternate screen.
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::Stylize;
@@ -180,8 +182,9 @@ impl Drop for Screen {
 }
 
 /// Shows `items` as a checklist on the terminal until it is confirmed,
-/// answering with the ticks, or cancelled, answering `None`.
-pub fn run(items: Vec<Item>) -> io::Result<Option<Vec<bool>>> {
+/// answering with the ticks, or cancelled, answering `None`. Setting `stop`
+/// cancels it too, as when leech is told to stop.
+pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>> {
     let mut list = Checklist::new(items);
     let mut err = io::stderr();
     execute!(err, terminal::EnterAlternateScreen, cursor::Hide)?;
@@ -191,6 +194,11 @@ pub fn run(items: Vec<Item>) -> io::Result<Option<Vec<bool>>> {
         let (w, h) = terminal::size().unwrap_or((80, 24));
         let (width, height) = ((w as usize).max(20), (h as usize).max(4));
         list.draw(&mut err, width, height)?;
+        while !event::poll(Duration::from_millis(100))? {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
         let Event::Key(k) = event::read()? else {
             continue;
         };

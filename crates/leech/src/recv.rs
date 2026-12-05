@@ -8,6 +8,7 @@
 //! fetches only what is missing and a changed file only what changed. A file
 //! whose old version matches throughout is left in place.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,6 +68,17 @@ struct OnDisk {
     handles: HandleCache<dyn ReadAt>,
 }
 
+impl OnDisk {
+    /// Reads `buf.len()` bytes of file `f` at `offset`.
+    fn read_file(&self, f: usize, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let path = self.paths[f].as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let h = self
+            .handles
+            .get_or_open(f, || Ok(Arc::from(self.backend.open_read(path)?)))?;
+        h.read_exact_at(buf, offset)
+    }
+}
+
 impl Storage for OnDisk {
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         for span in self.info.spans(offset, buf.len() as u64) {
@@ -99,7 +111,63 @@ pub fn files_of(info: &Info, p: u32) -> impl Iterator<Item = usize> + '_ {
 
 struct Checked {
     have: Bitfield,
+    /// Pieces shared with files left out whose received files' bytes are
+    /// as they were when the piece was last verified: they count as present
+    /// without being fetched.
+    trusted: Bitfield,
     in_place: Vec<bool>,
+}
+
+/// Where [`Edges`] are kept for a multi-file torrent.
+fn edges_path(info: &Info) -> Option<RelPath> {
+    info.multi_file
+        .then(|| RelPath::new(&info.name).ok()?.join(EDGES).ok())
+        .flatten()
+}
+
+const EDGES: &str = ".leech-pick";
+
+/// What a picked fetch knew of the pieces it shared with files left out:
+/// for each such piece, the SHA-256 of each received file's bytes in it
+/// when the piece was verified. A piece can be verified only whole, so
+/// without this a picked file could not be found complete again once the
+/// part files holding its neighbours' bytes were gone.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Edges {
+    info_hash: String,
+    pieces: BTreeMap<u32, BTreeMap<usize, String>>,
+}
+
+impl Edges {
+    fn load(backend: &Local, info: &Info) -> Edges {
+        let hash = info.info_hash().hex();
+        edges_path(info)
+            .and_then(|p| std::fs::read(backend.root().join(p.as_str())).ok())
+            .and_then(|b| serde_json::from_slice::<Edges>(&b).ok())
+            .filter(|e| e.info_hash == hash)
+            .unwrap_or(Edges {
+                info_hash: hash,
+                pieces: BTreeMap::new(),
+            })
+    }
+
+    fn save(&self, backend: &Local, info: &Info) -> io::Result<()> {
+        let Some(path) = edges_path(info) else {
+            return Ok(());
+        };
+        let at = backend.root().join(path.as_str());
+        if self.pieces.is_empty() {
+            return match std::fs::remove_file(at) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        std::fs::write(at, serde_json::to_vec(self).map_err(io::Error::other)?)
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    leech_torrent::hex(&sha2::Sha256::digest(bytes))
 }
 
 /// Works out which pieces are already on disk, copying those found in old
@@ -109,6 +177,7 @@ fn check(
     backend: &Arc<Local>,
     dests: &[Option<RelPath>],
     parts: &[Option<RelPath>],
+    edges: &Edges,
     events: &mpsc::UnboundedSender<Event>,
 ) -> io::Result<Checked> {
     let n = info.num_pieces();
@@ -152,9 +221,10 @@ fn check(
         })
         .collect();
     let mut in_place = vec![false; info.files.len()];
-    if candidates.is_empty() {
+    if candidates.is_empty() && edges.pieces.is_empty() {
         return Ok(Checked {
             have: Bitfield::new(n),
+            trusted: Bitfield::new(n),
             in_place,
         });
     }
@@ -203,12 +273,47 @@ fn check(
     report(total);
     let have = have.into_inner().unwrap();
 
+    let mut trusted = Bitfield::new(n);
+    let mut buf = Vec::new();
+    for (&p, hashes) in &edges.pieces {
+        if p >= n || have.get(p) {
+            continue;
+        }
+        let r = info.piece_range(p);
+        let mut ours = info
+            .spans(r.start, r.end - r.start)
+            .filter(|s| dests[s.file].is_some())
+            .peekable();
+        if ours.peek().is_none() {
+            continue;
+        }
+        let same = ours.all(|s| {
+            buf.resize(s.len as usize, 0);
+            available(s.file, s.file_offset + s.len)
+                && hashes
+                    .get(&s.file)
+                    .is_some_and(|h| source.read_file(s.file, s.file_offset, &mut buf).is_ok() && *h == digest(&buf))
+        });
+        if same {
+            trusted.set(p);
+        }
+    }
+
     // An old file that matches throughout stays where it is; other old
     // files lend their matching pieces to new part files.
     for (f, e) in existing.iter().enumerate() {
         if let Existing::Old(len) = *e {
             let pieces = info.file_pieces(f);
-            in_place[f] = len == info.files[f].length && pieces.clone().all(|p| have.get(p));
+            in_place[f] = len == info.files[f].length && pieces.clone().all(|p| have.get(p) || trusted.get(p));
+        }
+    }
+    // A trusted piece's bytes are not copied, so an old file moving to a
+    // part file has it fetched.
+    for p in 0..n {
+        if trusted.get(p)
+            && files_of(info, p).any(|f| dests[f].is_some() && matches!(existing[f], Existing::Old(_)) && !in_place[f])
+        {
+            trusted.clear(p);
         }
     }
     let copy_to: Vec<Option<RelPath>> = (0..info.files.len())
@@ -246,7 +351,11 @@ fn check(
             return Err(e);
         }
     }
-    Ok(Checked { have, in_place })
+    Ok(Checked {
+        have,
+        trusted,
+        in_place,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,8 +461,9 @@ pub fn received_files(info: &Info) -> impl Iterator<Item = usize> + '_ {
 /// [`received_files`] going to `files[i]`, or left out where that is
 /// `None`. Only the pieces of the files received are fetched. Those shared
 /// with a file left out are written to its part file, as they must be
-/// whole to be verified, and that part file is removed once the transfer
-/// is complete, unless it was there before.
+/// whole to be verified; once the transfer is complete those part files,
+/// and directories made only for them, are removed, and [`Edges`] records
+/// the pieces so that the files received are found complete next time.
 pub async fn receive_from(
     root: &str,
     info: Arc<Info>,
@@ -388,24 +498,42 @@ pub async fn receive_from(
         }
     }
     let mut spill = Vec::new();
+    let mut made = Vec::new();
     for p in wanted.ones() {
         for f in files_of(&info, p) {
             if dests[f].is_none() && parts[f].is_none() && !info.files[f].attr.symlink {
                 let part = part_path(&RelPath::from_components(&info.file_dest(f))?);
-                let existed = backend.stat(&part).ok().flatten().is_some();
-                if !existed {
-                    spill.push(part.clone());
+                let mut at = part.parent();
+                while let Some(dir) = at.filter(|d| !d.is_root()) {
+                    if backend.stat(&dir).ok().flatten().is_some() || made.contains(&dir) {
+                        break;
+                    }
+                    at = dir.parent();
+                    made.push(dir);
                 }
+                spill.push(part.clone());
                 parts[f] = Some(part);
             }
         }
     }
-    let unwanted: Vec<u32> = (0..info.num_pieces()).filter(|&p| !wanted.get(p)).collect();
+    let edges = if swarm.public {
+        Edges::load(&backend, &info)
+    } else {
+        Edges::default()
+    };
+
+    let checked = {
+        let (info, backend, events) = (info.clone(), backend.clone(), events.clone());
+        let (dests, parts) = (dests.clone(), parts.clone());
+        tokio::task::spawn_blocking(move || check(&info, &backend, &dests, &parts, &edges, &events)).await??
+    };
+    let fetched = |p: u32| wanted.get(p) && !checked.trusted.get(p);
+    let unwanted: Vec<u32> = (0..info.num_pieces()).filter(|&p| !fetched(p)).collect();
     let total = if unwanted.is_empty() {
         info.payload_length()
     } else {
-        wanted
-            .ones()
+        (0..info.num_pieces())
+            .filter(|&p| fetched(p))
             .map(|p| {
                 let r = info.piece_range(p);
                 info.spans(r.start, r.end - r.start)
@@ -414,12 +542,6 @@ pub async fn receive_from(
                     .sum::<u64>()
             })
             .sum()
-    };
-
-    let checked = {
-        let (info, backend, events) = (info.clone(), backend.clone(), events.clone());
-        let (dests, parts) = (dests.clone(), parts.clone());
-        tokio::task::spawn_blocking(move || check(&info, &backend, &dests, &parts, &events)).await??
     };
 
     let paths = (0..info.files.len())
@@ -454,7 +576,10 @@ pub async fn receive_from(
     let tracked: Vec<Option<Tracked>> = (0..info.files.len())
         .map(|f| {
             let meta = metas[f].clone()?;
-            let remaining = info.file_pieces(f).filter(|&p| !checked.have.get(p)).count() as u32;
+            let remaining = info
+                .file_pieces(f)
+                .filter(|&p| !checked.have.get(p) && !checked.trusted.get(p))
+                .count() as u32;
             Some(Tracked {
                 dest: dests[f].clone()?,
                 part: parts[f].clone()?,
@@ -484,6 +609,9 @@ pub async fn receive_from(
         counted: checked.have.clone(),
         total,
         spill,
+        made,
+        wanted,
+        public: swarm.public,
     };
     tokio::spawn(finisher.run(rx, give_up_rx, cancel.clone(), result_tx));
     let port = swarm
@@ -523,6 +651,12 @@ struct Finisher {
     total: u64,
     /// Part files holding only the edges of files left out.
     spill: Vec<RelPath>,
+    /// Directories made only to hold `spill`.
+    made: Vec<RelPath>,
+    /// A public torrent, whose picked fetches keep [`Edges`].
+    public: bool,
+    /// The pieces holding files received.
+    wanted: Bitfield,
 }
 
 impl Finisher {
@@ -626,10 +760,8 @@ impl Finisher {
             }
         }
         let complete = error.is_none() && self.failed.is_empty();
-        if complete {
-            for part in &self.spill {
-                let _ = self.backend.remove_file(part);
-            }
+        if complete && self.public {
+            self.tidy().await;
         }
         let summary = Summary {
             files: self.files_done,
@@ -643,6 +775,53 @@ impl Finisher {
             Some(e) => Err(format!("writing failed: {e}")),
             None => Ok(summary),
         }));
+    }
+
+    /// After a complete transfer: records the pieces shared with files left
+    /// out in [`Edges`] and removes the part files and directories that held
+    /// their bytes.
+    async fn tidy(&mut self) {
+        let (info, backend) = (self.info.clone(), self.backend.clone());
+        let dests: Vec<Option<RelPath>> = self.files.iter().map(|t| t.as_ref().map(|t| t.dest.clone())).collect();
+        let (spill, mut made, wanted) = (
+            std::mem::take(&mut self.spill),
+            std::mem::take(&mut self.made),
+            self.wanted.clone(),
+        );
+        let r = tokio::task::spawn_blocking(move || {
+            let mut edges = Edges::load(&backend, &info);
+            edges.pieces.retain(|&p, _| !wanted.get(p));
+            let mut buf = Vec::new();
+            for p in wanted.ones() {
+                if files_of(&info, p).all(|f| dests[f].is_some()) {
+                    continue;
+                }
+                let r = info.piece_range(p);
+                let mut hashes = BTreeMap::new();
+                for s in info.spans(r.start, r.end - r.start) {
+                    let Some(dest) = &dests[s.file] else { continue };
+                    buf.resize(s.len as usize, 0);
+                    backend.open_read(dest)?.read_exact_at(&mut buf, s.file_offset)?;
+                    hashes.insert(s.file, digest(&buf));
+                }
+                edges.pieces.insert(p, hashes);
+            }
+            edges.save(&backend, &info)?;
+            for part in &spill {
+                let _ = backend.remove_file(part);
+            }
+            made.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            for dir in &made {
+                let _ = backend.remove_dir(dir);
+            }
+            io::Result::Ok(())
+        })
+        .await;
+        if let Ok(Err(e)) = r {
+            let _ = self.events.send(Event::Warning {
+                message: format!("could not record the picked files' shared pieces: {e}"),
+            });
+        }
     }
 
     fn progress(&self) {

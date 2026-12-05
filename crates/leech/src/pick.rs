@@ -63,9 +63,16 @@ impl Pick {
 
     /// Whether a pattern matches the file `path` or a directory it is in.
     pub fn matches(&self, path: &RelPath) -> bool {
-        if self.filter.matches(path, Kind::File) {
-            return true;
-        }
+        self.filter.matches(path, Kind::File) || self.within(path)
+    }
+
+    /// Whether a pattern matches the directory `path` or one it is in.
+    pub fn matches_dir(&self, path: &RelPath) -> bool {
+        self.filter.matches(path, Kind::Dir) || self.within(path)
+    }
+
+    /// Whether a pattern matches a directory `path` is in.
+    fn within(&self, path: &RelPath) -> bool {
         let mut at = path.parent();
         while let Some(dir) = at.filter(|d| !d.is_root()) {
             if self.filter.matches(&dir, Kind::Dir) {
@@ -83,9 +90,10 @@ impl Pick {
 
     /// The paths of `items` (the matches) to take: those ticked in the
     /// checklist `chooser` shows, every one without a chooser, or, once
-    /// chosen, all but those unticked then.
+    /// chosen, all but those unticked then. Once chosen, no match at all is
+    /// an empty choice rather than an error, so that `--watch --delete`
+    /// carries the last match's removal over.
     pub async fn choose(&self, items: Vec<Item>, chooser: Option<&Chooser>) -> anyhow::Result<HashSet<String>> {
-        anyhow::ensure!(!items.is_empty(), "--pick matches nothing");
         if let Some(unticked) = self.unticked.lock().unwrap().as_ref() {
             return Ok(items
                 .into_iter()
@@ -93,6 +101,7 @@ impl Pick {
                 .filter(|p| !unticked.contains(p))
                 .collect());
         }
+        anyhow::ensure!(!items.is_empty(), "--pick matches nothing");
         let ticks = match chooser {
             Some(c) => (c.0)(items.clone())
                 .await
@@ -120,16 +129,24 @@ pub fn candidates(pick: &Pick, src: &[Entry]) -> Vec<Item> {
         .collect()
 }
 
+/// The directories `path` is in, nearest first, the root last.
+fn ancestors(path: &RelPath) -> impl Iterator<Item = RelPath> {
+    std::iter::successors(path.parent(), RelPath::parent)
+}
+
 /// Narrows two manifests to the `chosen` source paths and the directories
-/// holding them. The destination also keeps the non-directories `deletable`
-/// allows, so that `--delete` can remove those and nothing else.
+/// holding them, so that `--delete` can remove nothing but what the pick
+/// covers. The destination also keeps the entries `deletable` allows (given
+/// a path and whether it is a directory): files outright, and directories
+/// only when everything in them may go too and they either hold such a
+/// file or are allowed themselves.
 pub fn narrow(
     src: Vec<Entry>,
     dst: Vec<Entry>,
     chosen: &HashSet<String>,
-    deletable: impl Fn(&RelPath) -> bool,
+    deletable: impl Fn(&RelPath, bool) -> bool,
 ) -> (Vec<Entry>, Vec<Entry>) {
-    let mut keep: HashSet<String> = HashSet::new();
+    let mut keep: HashSet<String> = HashSet::from([String::new()]);
     for p in chosen {
         let mut at = RelPath::new(p).ok();
         while let Some(path) = at {
@@ -140,9 +157,29 @@ pub fn narrow(
         }
     }
     let src = src.into_iter().filter(|e| keep.contains(e.path.as_str())).collect();
+    let doomed = |e: &Entry| e.kind != Kind::Dir && !keep.contains(e.path.as_str()) && deletable(&e.path, false);
+    // Directories holding something that stays, and those holding something
+    // that goes.
+    let mut held = HashSet::new();
+    let mut holding = HashSet::new();
+    for e in dst.iter().filter(|e| e.kind != Kind::Dir) {
+        let set = if doomed(e) { &mut holding } else { &mut held };
+        for a in ancestors(&e.path) {
+            if !set.insert(a) {
+                break;
+            }
+        }
+    }
     let dst = dst
         .into_iter()
-        .filter(|e| keep.contains(e.path.as_str()) || (e.kind != Kind::Dir && deletable(&e.path)))
+        .filter(|e| {
+            keep.contains(e.path.as_str())
+                || if e.kind == Kind::Dir {
+                    !held.contains(&e.path) && (holding.contains(&e.path) || deletable(&e.path, true))
+                } else {
+                    doomed(e)
+                }
+        })
         .collect();
     (src, dst)
 }
@@ -249,6 +286,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn once_chosen_no_match_is_an_empty_choice() {
+        let p = pick(&["*"]);
+        p.choose(items(&["a"]), None).await.unwrap();
+        assert!(p.choose(Vec::new(), None).await.unwrap().is_empty());
+        // Narrowed to nothing, the roots stay, so --delete reaches the match.
+        let src = vec![entry("", Kind::Dir)];
+        let dst = vec![entry("", Kind::Dir), entry("a", Kind::File)];
+        let (s, d) = narrow(src, dst, &HashSet::new(), |path, _| p.matches(path));
+        assert_eq!(paths(&s), [""]);
+        assert_eq!(paths(&d), ["", "a"]);
+    }
+
+    #[tokio::test]
     async fn cancelling_or_unticking_everything_picks_nothing() {
         for answer in [None, Some(vec![false, false])] {
             let p = pick(&["*"]);
@@ -283,8 +333,8 @@ mod tests {
         let chosen = set(&["s2/e1.mkv"]);
         // e2 was unticked: it is neither sent nor deleted.
         let unticked = set(&["s2/e2.mkv"]);
-        let (s, d) = narrow(src, dst, &chosen, |path| {
-            p.matches(path) && !unticked.contains(path.as_str())
+        let (s, d) = narrow(src, dst, &chosen, |path, dir| {
+            !dir && p.matches(path) && !unticked.contains(path.as_str())
         });
         assert_eq!(paths(&s), ["", "s2", "s2/e1.mkv"]);
         assert_eq!(paths(&d), ["", "s2", "s2/gone.mkv"]);
@@ -301,9 +351,18 @@ mod tests {
             entry("c.txt", Kind::File),
             entry("dir", Kind::Dir),
             entry("dir/x.txt", Kind::File),
+            entry("empty", Kind::Dir),
+            entry("gone", Kind::Dir),
+            entry("gone/a.mkv", Kind::File),
+            entry("mixed", Kind::Dir),
+            entry("mixed/a.mkv", Kind::File),
+            entry("mixed/b.txt", Kind::File),
+            entry("old.mkv", Kind::Dir),
         ];
         let p = pick(&["*.mkv"]);
-        let (s, d) = narrow(src, dst, &set(&["a.mkv"]), |path| p.matches(path));
+        let (s, d) = narrow(src, dst, &set(&["a.mkv"]), |path, dir| {
+            if dir { p.matches_dir(path) } else { p.matches(path) }
+        });
         let pl = plan(
             &s,
             &d,
@@ -312,7 +371,7 @@ mod tests {
                 checksum: false,
             },
         );
-        let removed: Vec<&str> = pl
+        let mut removed: Vec<&str> = pl
             .after
             .iter()
             .filter_map(|op| match op {
@@ -320,6 +379,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(removed, ["b.mkv"]);
+        removed.sort();
+        assert_eq!(removed, ["b.mkv", "gone", "mixed/a.mkv", "old.mkv"]);
     }
 }
