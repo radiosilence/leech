@@ -13,6 +13,7 @@ mod proto;
 mod public;
 mod recv;
 mod remote;
+mod routes;
 mod send;
 mod serve;
 mod sync;

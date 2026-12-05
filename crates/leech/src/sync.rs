@@ -27,6 +27,7 @@ use crate::proto::{
     Started, StatReply, Summary,
 };
 use crate::remote::{Endpoint, Lost, Ssh};
+use crate::routes;
 use crate::worker::Worker;
 
 #[derive(Debug, Clone)]
@@ -711,12 +712,52 @@ impl Copy<'_> {
             timeout: Duration::from_secs(5),
         };
         let peer: PeerAddr = addr.parse()?;
-        match connector.connect(&peer).await {
-            Ok(_) => Ok((addr, spec)),
+        let remembered = ssh.is_ssh() && routes::tunnelled_lately(&ssh.host);
+        if remembered {
+            *tunnel = true;
+            return Ok(through_ssh());
+        }
+        // Direct normally answers within a round trip; if it has not after a
+        // moment, SSH is tried alongside it and whichever answers first is
+        // used. SSH needs several round trips, so it only wins when direct is
+        // blocked or far slower.
+        let direct = connector.connect(&peer);
+        tokio::pin!(direct);
+        let early = tokio::select! {
+            r = &mut direct => Some(r),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => None,
+        };
+        let result = match early {
+            Some(r) => r,
+            None if ssh.is_ssh() => {
+                let via_ssh = Connector {
+                    route: crate::net::route(&through_ssh().1)?,
+                    tls: None,
+                    timeout: Duration::from_secs(20),
+                };
+                let local: PeerAddr = through_ssh().0.parse()?;
+                let tunnelled = via_ssh.connect(&local);
+                tokio::pin!(tunnelled);
+                tokio::select! {
+                    r = &mut direct => r,
+                    r = &mut tunnelled => match r {
+                        Ok(_) => Err(std::io::Error::other("SSH answered sooner")),
+                        Err(_) => direct.await,
+                    },
+                }
+            }
+            None => direct.await,
+        };
+        match result {
+            Ok(_) => {
+                routes::forget(&ssh.host);
+                Ok((addr, spec))
+            }
             Err(e) if ssh.is_ssh() => {
                 (self.report)(Report::Note {
-                    message: format!("cannot reach {addr} ({e}); carrying the transfer over SSH"),
+                    message: format!("cannot reach {addr} directly ({e}); carrying the transfer over SSH"),
                 });
+                routes::remember_tunnel(&ssh.host);
                 *tunnel = true;
                 Ok(through_ssh())
             }

@@ -13,3 +13,7 @@
 - **Nothing to install on hosts.** A host without a matching leech is sent one over the SSH connection, gzipped: the running binary when the host can run it, otherwise the release binary for the host's system, downloaded locally and cached so the host needs no internet access. A glibc build sends the static release binary to Linux hosts. The host keeps only the current version in `~/.cache/leech/bin`, and `--no-keep` leaves nothing behind.
 - **rsync-style copies.** `leech SRC DST` copies a file or directory to or from a host with rsync's trailing-slash rules, `--delete`, `--exclude`, `--dry-run` and `--checksum`. Unchanged files are skipped by size and modification time, and a changed file sends only the pieces that differ from the old version.
 - **SSH fallback.** When the host's data port cannot be reached directly, data connections run through SSH (`ssh -W`); `--tunnel` asks for that from the start and `--proxy` routes them through a SOCKS5 or HTTP proxy instead.
+
+### Changed
+
+- **Faster fallback to SSH.** When the host's data port does not answer within 250 ms, the SSH route is tried alongside it and whichever connects first is used, instead of waiting up to five seconds; a host reached through SSH is remembered for a day, so later transfers go straight there.

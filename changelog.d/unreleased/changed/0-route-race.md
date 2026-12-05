@@ -1,0 +1,1 @@
+- **Faster fallback to SSH.** When the host's data port does not answer within 250 ms, the SSH route is tried alongside it and whichever connects first is used, instead of waiting up to five seconds; a host reached through SSH is remembered for a day, so later transfers go straight there.

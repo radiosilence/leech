@@ -57,10 +57,7 @@ async fn this() -> anyhow::Result<Vec<u8>> {
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("leech/bin"))
+    crate::hashcache::cache_dir().map(|d| d.join("bin"))
 }
 
 /// The release binary `name`, from the cache or downloaded into it. Other
