@@ -59,11 +59,16 @@ pub enum BlockOutcome {
 pub struct Picker {
     info: Arc<Info>,
     have: Bitfield,
+    /// Pieces given up on: never requested, and not needed for completion.
+    unwanted: Bitfield,
     partial: BTreeMap<u32, Partial>,
     availability: Vec<u16>,
     order: Order,
     cursor: u32,
+    /// Wanted pieces neither had nor in progress.
     unstarted: u32,
+    /// Wanted pieces not yet had.
+    missing: u32,
 }
 
 impl Picker {
@@ -71,7 +76,9 @@ impl Picker {
         let n = info.num_pieces();
         Picker {
             unstarted: n - have.count(),
+            missing: n - have.count(),
             availability: vec![0; n as usize],
+            unwanted: Bitfield::new(n),
             info,
             have,
             partial: BTreeMap::new(),
@@ -84,8 +91,26 @@ impl Picker {
         &self.have
     }
 
+    /// Whether every piece still wanted has been verified.
     pub fn is_complete(&self) -> bool {
-        self.have.is_full()
+        self.missing == 0
+    }
+
+    fn wanted(&self, piece: u32) -> bool {
+        !self.have.get(piece) && !self.unwanted.get(piece)
+    }
+
+    /// Stops asking for `piece`. Work in progress on it is dropped; blocks
+    /// still in flight arrive as unexpected.
+    pub fn unwant(&mut self, piece: u32) {
+        if piece >= self.info.num_pieces() || !self.wanted(piece) {
+            return;
+        }
+        self.unwanted.set(piece);
+        self.missing -= 1;
+        if self.partial.remove(&piece).is_none() {
+            self.unstarted -= 1;
+        }
     }
 
     pub fn partial_count(&self) -> usize {
@@ -133,15 +158,15 @@ impl Picker {
         }
     }
 
-    /// Whether `bits` holds a piece we lack.
+    /// Whether `bits` holds a piece we lack and want.
     pub fn wants_from(&self, bits: &Bitfield) -> bool {
         if self.is_complete() {
             return false;
         }
-        if bits.is_full() {
+        if bits.is_full() && self.unwanted.count() == 0 {
             return true;
         }
-        bits.ones().any(|p| !self.have.get(p))
+        bits.ones().any(|p| self.wanted(p))
     }
 
     /// Picks up to `max` blocks for connection `conn`, whose peer has
@@ -236,7 +261,7 @@ impl Picker {
             return None;
         }
         let n = self.info.num_pieces();
-        let fresh = |p: u32, s: &Picker| !s.have.get(p) && !s.partial.contains_key(&p);
+        let fresh = |p: u32, s: &Picker| s.wanted(p) && !s.partial.contains_key(&p);
         match self.order {
             Order::Sequential => {
                 while self.cursor < n && !fresh(self.cursor, self) {
@@ -325,7 +350,9 @@ impl Picker {
     /// connections that sent it are returned.
     pub fn on_verified(&mut self, piece: u32, ok: bool) -> Vec<ConnId> {
         if ok {
-            self.partial.remove(&piece);
+            if self.partial.remove(&piece).is_some() && !self.unwanted.get(piece) {
+                self.missing -= 1;
+            }
             self.have.set(piece);
             return Vec::new();
         }
@@ -524,6 +551,29 @@ mod tests {
         assert!(b.is_empty());
         p.pick(2, &only0, 8, t0 + SECOND * 6, SECOND * 5, &mut b);
         assert_eq!(b, a);
+    }
+
+    #[test]
+    fn unwanted_pieces_are_skipped_and_do_not_block_completion() {
+        let info = info(4 * BLOCK as u64, BLOCK as u64);
+        let mut p = Picker::new(info, Bitfield::new(4), Order::Sequential);
+        let all = Bitfield::full(4);
+        let mut a = Vec::new();
+        p.pick(1, &all, 1, Instant::now(), SECOND, &mut a);
+        assert_eq!(a[0].piece, 0);
+        p.unwant(0);
+        p.unwant(2);
+        assert_eq!(p.on_block(1, a[0]), BlockOutcome::Unexpected);
+        let mut b = Vec::new();
+        p.pick(1, &all, 10, Instant::now(), SECOND * 100, &mut b);
+        assert_eq!(b.iter().map(|x| x.piece).collect::<Vec<_>>(), vec![1, 3]);
+        for x in &b {
+            p.on_block(1, *x);
+            assert!(p.write_done(x.piece));
+            p.on_verified(x.piece, true);
+        }
+        assert!(p.is_complete());
+        assert!(!p.wants_from(&all));
     }
 
     #[test]

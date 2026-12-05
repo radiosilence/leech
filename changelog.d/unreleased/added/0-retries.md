@@ -1,0 +1,1 @@
+- **Retries and resume.** A dropped SSH connection, or a transfer that moves no data for `--stall` seconds, is started again up to `--retries` times, resuming from verified pieces; files are written beside their destinations and renamed into place when complete.

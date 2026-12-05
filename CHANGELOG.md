@@ -4,4 +4,10 @@
 
 ### Added
 
+- **Completion and listing.** Shells set up with `COMPLETE=<shell> leech` complete local paths, `~/.ssh/config` hosts and paths on hosts; `leech ls` lists a directory here or on a host.
 - **leech.** Copies files and directories between machines over BitTorrent, with SSH used only to start the far end and agree on what to send. Several connections carry each transfer, a stalled one is dropped and reopened, and an interrupted transfer resumes from the pieces already verified.
+- **Progress and JSON output.** Redrawn progress lines on a terminal, plain lines otherwise, and `--json` for one event per line on stdout.
+- **Retries and resume.** A dropped SSH connection, or a transfer that moves no data for `--stall` seconds, is started again up to `--retries` times, resuming from verified pieces; files are written beside their destinations and renamed into place when complete.
+- **Nothing to install on hosts.** A host without a matching leech is sent a copy of the running binary over the SSH connection, kept in `~/.cache/leech/bin` for later runs.
+- **rsync-style copies.** `leech SRC DST` copies a file or directory to or from a host with rsync's trailing-slash rules, `--delete`, `--exclude`, `--dry-run` and `--checksum`. Unchanged files are skipped by size and modification time, and a changed file sends only the pieces that differ from the old version.
+- **SSH fallback.** When the host's data port cannot be reached directly, data connections run through SSH (`ssh -W`); `--tunnel` asks for that from the start and `--proxy` routes them through a SOCKS5 or HTTP proxy instead.

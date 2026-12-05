@@ -1,0 +1,1 @@
+- **Completion and listing.** Shells set up with `COMPLETE=<shell> leech` complete local paths, `~/.ssh/config` hosts and paths on hosts; `leech ls` lists a directory here or on a host.

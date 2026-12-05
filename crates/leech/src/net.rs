@@ -1,0 +1,78 @@
+//! Turning a [`Net`] request into an engine session.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::Context;
+use leech_engine::tls::Pinned;
+use leech_engine::{Connector, PeerAddr, Proxy, Route, Session, SessionConfig};
+
+use crate::proto::{Net, RouteSpec};
+
+pub struct Setup {
+    pub session: Session,
+    /// The peer to connect to, and how many connections to keep to it.
+    pub dial: Option<(PeerAddr, usize)>,
+    pub port: Option<u16>,
+}
+
+pub fn route(spec: &RouteSpec) -> anyhow::Result<Route> {
+    Ok(match spec {
+        RouteSpec::Direct => Route::Direct,
+        RouteSpec::Proxy { url } => Route::Proxy(Proxy::parse(url)?),
+        RouteSpec::Command { argv } => Route::Command(argv.clone()),
+    })
+}
+
+/// A session that listens or dials as `net` says, in `tls` if given.
+pub async fn session(net: &Net, tls: Option<&Pinned>) -> anyhow::Result<Setup> {
+    let client = format!("leech {}", env!("CARGO_PKG_VERSION"));
+    match net {
+        Net::Listen { bind } => {
+            let addr: SocketAddr = bind.parse().with_context(|| format!("bad listen address {bind}"))?;
+            let config = |listen| SessionConfig {
+                listen: Some(listen),
+                tls_server: tls.map(|p| p.server.clone()),
+                client: client.clone(),
+                ..SessionConfig::default()
+            };
+            let session = match Session::new(config(addr)).await {
+                // A host without IPv6 cannot bind `[::]`; listen on IPv4 alone.
+                Err(_) if addr.ip().is_unspecified() && addr.is_ipv6() => {
+                    Session::new(config(SocketAddr::from(([0, 0, 0, 0], addr.port())))).await
+                }
+                other => other,
+            }
+            .with_context(|| format!("listening on {bind}"))?;
+            let port = session.local_addr().map(|a| a.port());
+            Ok(Setup {
+                session,
+                dial: None,
+                port,
+            })
+        }
+        Net::Dial {
+            addr,
+            route: spec,
+            connections,
+        } => {
+            let connector = Connector {
+                route: route(spec)?,
+                tls: tls.map(|p| p.client.clone()),
+                timeout: Duration::from_secs(20),
+            };
+            let session = Session::new(SessionConfig {
+                connector,
+                client,
+                ..SessionConfig::default()
+            })
+            .await?;
+            let peer: PeerAddr = addr.parse()?;
+            Ok(Setup {
+                session,
+                dial: Some((peer, (*connections).max(1))),
+                port: None,
+            })
+        }
+    }
+}

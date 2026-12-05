@@ -22,6 +22,17 @@ impl Local {
         &self.root
     }
 
+    /// Metadata for any local path, following a final symlink when `follow`;
+    /// `None` when nothing is there.
+    pub fn stat_path(path: &Path, follow: bool) -> io::Result<Option<Meta>> {
+        let m = if follow {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        Ok(not_found_is_none(m)?.map(|m| meta_of(&m)))
+    }
+
     pub fn path(&self, rel: &RelPath) -> PathBuf {
         let mut p = self.root.clone();
         for c in rel.components() {

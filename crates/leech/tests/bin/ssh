@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Stands in for ssh in tests: the "host" is this machine, with HOME set to
+$FAKE_SSH_HOME and a PATH without leech on it.
+
+  ssh [options] host command...   runs the command with sh, as sshd would
+  ssh -G host                     prints the host's configuration
+  ssh -W host:port host           relays stdio to host:port
+"""
+
+import os
+import socket
+import sys
+import threading
+
+TAKES_VALUE = {"-o", "-p", "-i", "-F", "-l", "-J", "-W", "-b", "-c", "-m", "-E", "-L", "-R", "-D"}
+
+args = sys.argv[1:]
+opts, rest = {}, []
+i = 0
+while i < len(args):
+    a = args[i]
+    if not rest and a in TAKES_VALUE:
+        opts[a] = args[i + 1]
+        i += 2
+    elif not rest and a.startswith("-"):
+        opts[a] = True
+        i += 1
+    else:
+        rest.append(a)
+        i += 1
+
+if os.environ.get("FAKE_SSH_FAIL"):
+    sys.stderr.write("ssh: connect to host fake port 22: Connection refused\n")
+    sys.exit(255)
+
+if "-G" in opts:
+    print("hostname 127.0.0.1")
+    print("port 22")
+    sys.exit(0)
+
+if "-W" in opts:
+    host, port = opts["-W"].rsplit(":", 1)
+    s = socket.create_connection((host, int(port)))
+
+    def up():
+        while True:
+            data = os.read(0, 65536)
+            if not data:
+                break
+            s.sendall(data)
+        s.shutdown(socket.SHUT_WR)
+
+    threading.Thread(target=up, daemon=True).start()
+    while True:
+        data = s.recv(65536)
+        if not data:
+            break
+        os.write(1, data)
+    sys.exit(0)
+
+home = os.environ["FAKE_SSH_HOME"]
+env = {"HOME": home, "PATH": "/usr/bin:/bin", "SHELL": "/bin/sh"}
+os.chdir(home)
+os.execve("/bin/sh", ["sh", "-c", " ".join(rest[1:])], env)

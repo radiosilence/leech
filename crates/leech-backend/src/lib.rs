@@ -267,6 +267,17 @@ pub struct Walk {
 /// directories read at once. Names that are not valid [`RelPath`]
 /// components (not UTF-8, for instance) are reported as errors and skipped.
 pub fn walk(backend: &dyn Backend, root: &RelPath, threads: usize) -> Walk {
+    walk_filtered(backend, root, threads, &|_, _| true)
+}
+
+/// [`walk`], leaving out entries for which `keep` (given the path relative
+/// to `root`) is false. A directory left out is not descended into.
+pub fn walk_filtered(
+    backend: &dyn Backend,
+    root: &RelPath,
+    threads: usize,
+    keep: &(dyn Fn(&RelPath, &Meta) -> bool + Sync),
+) -> Walk {
     struct Shared {
         queue: Vec<RelPath>,
         busy: usize,
@@ -314,10 +325,14 @@ pub fn walk(backend: &dyn Backend, root: &RelPath, threads: usize) -> Walk {
                                         continue;
                                     }
                                 };
-                                if e.meta.kind == Kind::Dir {
-                                    g.queue.push(path.clone());
+                                let rel = path_below(root, &path);
+                                if !keep(&rel, &e.meta) {
+                                    continue;
                                 }
-                                g.result.entries.push((path_below(root, &path), e.meta));
+                                if e.meta.kind == Kind::Dir {
+                                    g.queue.push(path);
+                                }
+                                g.result.entries.push((rel, e.meta));
                             }
                         }
                         Err(err) => g.result.errors.push((path_below(root, &dir), err)),

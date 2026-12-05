@@ -78,7 +78,12 @@ pub enum Event {
         error: String,
     },
     Complete,
-    StorageError(String),
+    /// Reading or writing piece `piece` failed.
+    StorageError {
+        piece: u32,
+        kind: std::io::ErrorKind,
+        error: String,
+    },
 }
 
 /// Per-connection counters, shared between the connection's task and
@@ -292,7 +297,22 @@ impl Torrent {
         *self.0.complete.borrow()
     }
 
-    /// Resolves once every piece is verified.
+    /// Stops fetching `pieces`; the torrent completes without them.
+    pub fn unwant(&self, pieces: impl IntoIterator<Item = u32>) {
+        let t = &self.0;
+        let mut s = t.state.lock().unwrap();
+        for p in pieces {
+            s.picker.unwant(p);
+        }
+        // Under the lock, so that `Complete` comes once and after the
+        // `Verified` events of every piece that led to it.
+        if s.picker.is_complete() && !t.is_complete() {
+            t.complete.send_replace(true);
+            t.emit(Event::Complete);
+        }
+    }
+
+    /// Resolves once every wanted piece is verified.
     pub async fn wait_complete(&self) {
         let mut rx = self.0.complete.subscribe();
         let _ = rx.wait_for(|c| *c).await;
@@ -457,7 +477,11 @@ impl TorrentShared {
             Err(e) => {
                 s.picker.write_failed(b);
                 drop(s);
-                self.emit(Event::StorageError(e.to_string()));
+                self.emit(Event::StorageError {
+                    piece: b.piece,
+                    kind: e.kind(),
+                    error: e.to_string(),
+                });
             }
         }
     }
@@ -472,7 +496,11 @@ impl TorrentShared {
             let result = tokio::task::spawn_blocking(move || hash_piece(&*storage, &info, piece)).await;
             let ok = matches!(&result, Ok(Ok(h)) if *h == t.info.pieces[piece as usize]);
             if let Ok(Err(e)) = &result {
-                t.emit(Event::StorageError(e.to_string()));
+                t.emit(Event::StorageError {
+                    piece,
+                    kind: e.kind(),
+                    error: e.to_string(),
+                });
             }
             t.verified(piece, ok);
         });
@@ -493,9 +521,10 @@ impl TorrentShared {
                     let _ = p.tx.send(Cmd::NotInterested);
                 }
             }
-            drop(s);
+            // Under the lock, so that events arrive in the order the pieces
+            // were verified: `Complete` after the last `Verified`.
             self.emit(Event::Verified(piece));
-            if complete {
+            if complete && !self.is_complete() {
                 self.complete.send_replace(true);
                 self.emit(Event::Complete);
             }

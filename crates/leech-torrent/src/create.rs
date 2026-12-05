@@ -49,6 +49,9 @@ pub struct Options {
     pub threads: usize,
     /// Make a single-file torrent. Requires exactly one source file.
     pub single_file: bool,
+    /// Random bytes stored in the info dictionary, so its hash cannot be
+    /// worked out from the content alone.
+    pub nonce: Option<[u8; 16]>,
 }
 
 impl Options {
@@ -60,6 +63,7 @@ impl Options {
             align_at: 1 << 20,
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
             single_file: false,
+            nonce: None,
         }
     }
 }
@@ -79,6 +83,8 @@ pub trait PieceCache: Sync {
 /// Live counters for a build in progress, safe to read from another thread.
 #[derive(Debug, Default)]
 pub struct Progress {
+    /// Payload bytes to hash, set when a build starts.
+    pub total: AtomicU64,
     /// Payload bytes read and hashed.
     pub hashed: AtomicU64,
     /// Payload bytes whose piece hash came from the cache.
@@ -157,6 +163,9 @@ fn encode_info(opts: &Options, piece_length: u64, files: &[FileEntry], pieces: &
     if opts.private {
         pairs.push(("private", Value::Int(1)));
     }
+    if let Some(n) = opts.nonce {
+        pairs.push(("x-leech-nonce", Value::Bytes(n.to_vec())));
+    }
     if opts.single_file {
         let f = &files[0];
         pairs.push(("length", Value::Int(f.length as i64)));
@@ -187,6 +196,7 @@ pub fn build(
         ));
     }
     let total: u64 = files.iter().map(|f| f.length).sum();
+    progress.total.store(total, Ordering::Relaxed);
     let piece_length = opts.piece_length.unwrap_or_else(|| auto_piece_length(total));
     let (entries, source_of) = if opts.single_file {
         layout(files, piece_length, u64::MAX)

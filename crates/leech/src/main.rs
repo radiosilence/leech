@@ -1,3 +1,445 @@
-fn main() {
-    println!("Hello, world!");
+//! leech copies files between machines the way rsync does, but moves the
+//! data as a private BitTorrent transfer over several connections, with SSH
+//! only carrying the negotiation.
+
+mod complete;
+mod filter;
+mod hashcache;
+mod location;
+mod net;
+mod plan;
+mod proto;
+mod recv;
+mod remote;
+mod send;
+mod serve;
+mod sync;
+mod ui;
+mod units;
+mod worker;
+
+use std::collections::HashSet;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::engine::ArgValueCompleter;
+use leech_backend::Kind;
+use tokio::sync::mpsc;
+
+use crate::location::Location;
+use crate::proto::{ListEntry, Request};
+use crate::remote::{Endpoint, Ssh};
+use crate::sync::Outcome;
+use crate::ui::{Style, Ui};
+use crate::worker::Worker;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// rsync's exit status for a partial transfer.
+const PARTIAL: u8 = 23;
+/// rsync's exit status when interrupted.
+const INTERRUPTED: u8 = 20;
+
+/// Copies files between machines over BitTorrent, negotiated over SSH.
+///
+/// A location is a local path or host:path, as with rsync. A source
+/// directory named with a trailing slash has its contents copied; without
+/// one, the directory itself is copied into the destination.
+#[derive(Parser)]
+#[command(
+    name = "leech",
+    version,
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    after_help = "Completions: source <(COMPLETE=bash leech), or COMPLETE=zsh / fish / elvish / powershell."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+    #[command(flatten)]
+    copy: CopyArgs,
+}
+
+#[derive(Args)]
+struct CopyArgs {
+    /// What to copy: a path, or host:path.
+    #[arg(required = true, value_name = "SRC", add = ArgValueCompleter::new(complete::location))]
+    src: Option<String>,
+    /// Where to copy it.
+    #[arg(required = true, value_name = "DST", add = ArgValueCompleter::new(complete::location))]
+    dst: Option<String>,
+    /// Delete files in the destination that are not in the source.
+    #[arg(long)]
+    delete: bool,
+    /// Show what would change without changing anything.
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    /// Compare file contents, not size and modification time. Only pieces
+    /// that differ are sent.
+    #[arg(short = 'c', long)]
+    checksum: bool,
+    /// Leave out paths matching PATTERN (rsync style; may be repeated).
+    #[arg(long, value_name = "PATTERN")]
+    exclude: Vec<String>,
+    /// How many times to start again after losing the connection or
+    /// stalling.
+    #[arg(long, default_value_t = 5, value_name = "N")]
+    retries: u32,
+    #[command(flatten)]
+    net: NetArgs,
+    #[command(flatten)]
+    out: OutputArgs,
+    /// rsync's -a, -r and -z, accepted out of habit: leech always copies
+    /// recursively and keeps times, permissions and symlinks.
+    #[arg(short = 'a', hide = true, action = clap::ArgAction::Count)]
+    archive: u8,
+    #[arg(short = 'r', hide = true, action = clap::ArgAction::Count)]
+    recursive: u8,
+    #[arg(short = 'z', hide = true, action = clap::ArgAction::Count)]
+    compress: u8,
+}
+
+#[derive(Args)]
+struct NetArgs {
+    /// Connections to open to the other side.
+    #[arg(long, default_value_t = 4, value_name = "N")]
+    connections: usize,
+    /// Send data without TLS. It is still checked against the piece hashes.
+    #[arg(long)]
+    no_tls: bool,
+    /// Make data connections through a proxy: socks5://host:port or
+    /// http://host:port.
+    #[arg(long, env = "LEECH_PROXY", value_name = "URL")]
+    proxy: Option<String>,
+    /// Carry data inside SSH instead of connecting to the host directly.
+    #[arg(long)]
+    tunnel: bool,
+    /// The remote shell, with its options.
+    #[arg(
+        short = 'e',
+        long = "rsh",
+        env = "LEECH_RSH",
+        default_value = "ssh",
+        value_name = "COMMAND"
+    )]
+    rsh: String,
+    /// The port the host listens on for data (default: any free port).
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Connect to the host's data port at this address instead of the one
+    /// SSH uses.
+    #[arg(long, value_name = "ADDRESS")]
+    connect: Option<String>,
+    /// Where leech is on the host, if it should not be looked for (or
+    /// installed).
+    #[arg(long, value_name = "PATH")]
+    remote_leech: Option<String>,
+    /// Start an attempt again after this many seconds without data.
+    #[arg(long, default_value_t = 120, value_name = "SECONDS")]
+    stall: u64,
+}
+
+#[derive(Args)]
+struct OutputArgs {
+    /// Print one JSON object per line on stdout instead of progress.
+    #[arg(long)]
+    json: bool,
+    /// Print nothing but errors.
+    #[arg(short, long, conflicts_with = "verbose")]
+    quiet: bool,
+    /// List each file as it completes.
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List a directory, here or on a host.
+    Ls {
+        #[arg(default_value = ".", add = ArgValueCompleter::new(complete::location))]
+        location: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(
+            short = 'e',
+            long = "rsh",
+            env = "LEECH_RSH",
+            default_value = "ssh",
+            value_name = "COMMAND"
+        )]
+        rsh: String,
+        #[arg(long, value_name = "PATH")]
+        remote_leech: Option<String>,
+    },
+    /// The far end of a transfer, started over SSH.
+    #[command(hide = true)]
+    Serve {
+        /// Speak the control protocol on stdin and stdout.
+        #[arg(long)]
+        stdio: bool,
+        /// Print the protocol version and exit.
+        #[arg(long)]
+        protocol: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
+    let cli = Cli::parse();
+    let serving = matches!(cli.command, Some(Cmd::Serve { .. }));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("LEECH_LOG")
+                .unwrap_or_else(|_| (if serving { "warn" } else { "error" }).into()),
+        )
+        .init();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("leech: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(run(cli));
+    // Tasks still winding down (a peer connection timing out, say) are not
+    // waited for.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    code
+}
+
+async fn run(cli: Cli) -> ExitCode {
+    let result = match cli.command {
+        Some(Cmd::Serve { stdio, protocol }) => {
+            if protocol {
+                println!("{}", proto::PROTOCOL);
+                Ok(ExitCode::SUCCESS)
+            } else if stdio {
+                serve::stdio().await.map(|()| ExitCode::SUCCESS)
+            } else {
+                Err(anyhow::anyhow!("leech serve needs --stdio"))
+            }
+        }
+        Some(Cmd::Ls {
+            location,
+            json,
+            rsh,
+            remote_leech,
+        }) => ls(&location, json, &rsh, remote_leech)
+            .await
+            .map(|()| ExitCode::SUCCESS),
+        None => return copy(cli.copy).await,
+    };
+    result.unwrap_or_else(|e| {
+        eprintln!("leech: {e:#}");
+        ExitCode::FAILURE
+    })
+}
+
+fn rsh_argv(rsh: &str) -> anyhow::Result<Vec<String>> {
+    let argv = shell_words::split(rsh).map_err(|e| anyhow::anyhow!("bad remote shell {rsh:?}: {e}"))?;
+    anyhow::ensure!(!argv.is_empty(), "the remote shell command is empty");
+    Ok(argv)
+}
+
+async fn copy(a: CopyArgs) -> ExitCode {
+    let style = Style::pick(a.out.json, a.out.quiet);
+    let fail = |e: anyhow::Error| {
+        if style == Style::Json {
+            println!("{}", serde_json::json!({"type": "error", "error": format!("{e:#}")}));
+        } else {
+            eprintln!("leech: {e:#}");
+        }
+        ExitCode::FAILURE
+    };
+    let rsh = match rsh_argv(&a.net.rsh) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let src = Location::parse(a.src.as_deref().unwrap_or_default());
+    let dst = Location::parse(a.dst.as_deref().unwrap_or_default());
+    let opts = sync::Options {
+        delete: a.delete,
+        checksum: a.checksum,
+        dry_run: a.dry_run,
+        exclude: a.exclude,
+        connections: a.net.connections,
+        tls: !a.net.no_tls,
+        proxy: a.net.proxy,
+        tunnel: a.net.tunnel,
+        rsh,
+        port: a.net.port,
+        connect: a.net.connect,
+        remote_leech: a.net.remote_leech,
+        retries: a.retries,
+        stall: Duration::from_secs(a.net.stall.max(5)),
+    };
+    let ui = Ui::start(style, a.out.verbose);
+    let result = tokio::select! {
+        r = sync::run(&src, &dst, &opts, ui.reporter()) => Some(r),
+        _ = tokio::signal::ctrl_c() => None,
+    };
+    let shown = ui.finish().await;
+    match result {
+        None => {
+            eprintln!("leech: interrupted; run the same command again to resume");
+            ExitCode::from(INTERRUPTED)
+        }
+        Some(Err(e)) => fail(e),
+        Some(Ok(o)) => {
+            if style == Style::Json {
+                let mut v = serde_json::to_value(&o).unwrap_or_default();
+                v["type"] = "done".into();
+                println!("{v}");
+            } else {
+                print_outcome(&o, &shown, style == Style::Quiet);
+            }
+            if o.complete() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(PARTIAL)
+            }
+        }
+    }
+}
+
+fn plural(n: u64, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+
+fn print_outcome(o: &Outcome, shown: &HashSet<String>, quiet: bool) {
+    for (path, why) in &o.failed {
+        if !shown.contains(path) {
+            eprintln!("failed: {path}: {why}");
+        }
+    }
+    for e in &o.errors {
+        eprintln!("error: {e}");
+    }
+    if quiet {
+        return;
+    }
+    let mut parts = Vec::new();
+    if o.dry_run {
+        parts.push(format!(
+            "would send {} ({})",
+            plural(o.files, "file"),
+            units::bytes(o.bytes)
+        ));
+        if o.deleted > 0 {
+            parts.push(format!("would delete {}", o.deleted));
+        }
+    } else if o.files == 0 {
+        parts.push("nothing to send".to_string());
+    } else {
+        let rate = if o.seconds >= 1.0 {
+            format!(" at {}", units::rate((o.downloaded as f64 / o.seconds) as u64))
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "sent {} ({}) in {}",
+            plural(o.files, "file"),
+            units::bytes(o.bytes),
+            units::seconds(o.seconds)
+        ));
+        if o.downloaded != o.bytes {
+            parts.push(format!("{} over the network{rate}", units::bytes(o.downloaded)));
+        } else {
+            parts.last_mut().expect("pushed above").push_str(&rate);
+        }
+        if o.deleted > 0 {
+            parts.push(format!("deleted {}", o.deleted));
+        }
+    }
+    if o.unchanged > 0 {
+        parts.push(format!("{} unchanged", o.unchanged));
+    }
+    if !o.failed.is_empty() {
+        parts.push(format!("{} failed", o.failed.len()));
+    }
+    if o.attempts > 1 {
+        parts.push(format!("{} attempts", o.attempts));
+    }
+    eprintln!("{}", parts.join(", "));
+}
+
+/// Days since 1970 as a proleptic Gregorian date (Howard Hinnant's
+/// `civil_from_days`).
+fn civil(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
+}
+
+async fn ls(location: &str, json: bool, rsh: &str, remote_leech: Option<String>) -> anyhow::Result<()> {
+    let loc = Location::parse(location);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let ep = match &loc {
+        Location::Local(_) => Endpoint::Local(Worker::new(tx)?),
+        Location::Remote { host, .. } => Endpoint::Remote(
+            Ssh::new(&rsh_argv(rsh)?, host, remote_leech)
+                .connect(tx, &|m| eprintln!("{m}"))
+                .await?,
+        ),
+    };
+    let entries: anyhow::Result<Vec<ListEntry>> = ep
+        .get(Request::List {
+            path: loc.path().to_string(),
+        })
+        .await;
+    ep.close().await;
+    let entries = entries?;
+    if json {
+        println!("{}", serde_json::to_string(&entries)?);
+        return Ok(());
+    }
+    for e in entries {
+        let (k, suffix) = match e.kind {
+            Kind::Dir => ('d', "/"),
+            Kind::Symlink => ('l', "@"),
+            Kind::File => ('-', ""),
+            Kind::Other => ('?', ""),
+        };
+        let size = if e.kind == Kind::File {
+            units::bytes(e.size)
+        } else {
+            String::new()
+        };
+        println!("{k} {size:>9}  {}  {}{suffix}", civil(e.mtime.secs), e.name);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(civil(0), "1970-01-01 00:00");
+        assert_eq!(civil(951_782_400), "2000-02-29 00:00");
+        assert_eq!(civil(1_767_225_600 + 3_723), "2026-01-01 01:02");
+        assert_eq!(civil(-86_400), "1969-12-31 00:00");
+    }
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
 }

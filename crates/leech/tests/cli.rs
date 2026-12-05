@@ -1,0 +1,222 @@
+//! The leech binary end to end: local copies, and copies to and from a
+//! "host" reached through a stand-in for ssh (`tests/bin/ssh`) that runs the
+//! far end on this machine, with a home of its own and no leech installed.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn leech(home: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leech"));
+    c.env("FAKE_SSH_HOME", home)
+        .env("XDG_CACHE_HOME", home.join("local-cache"))
+        .env("LEECH_RSH", fake_ssh())
+        .env_remove("LEECH_PROXY");
+    c
+}
+
+fn fake_ssh() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/ssh")
+}
+
+fn run(c: &mut Command) -> Output {
+    let out = c.output().expect("leech runs");
+    assert!(
+        out.status.success(),
+        "{:?} failed ({}):\n{}",
+        c,
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn bytes(n: usize, seed: u8) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[1] ^ seed)
+        .collect()
+}
+
+fn set_mtime(path: &Path, secs: i64) {
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+fn tree(root: &Path) {
+    fs::create_dir_all(root.join("sub/deep")).unwrap();
+    fs::create_dir_all(root.join("empty")).unwrap();
+    fs::write(root.join("big.bin"), bytes(3_000_000, 1)).unwrap();
+    fs::write(root.join("sub/mid.bin"), bytes(300_000, 2)).unwrap();
+    fs::write(root.join("sub/deep/small.txt"), "hello\n").unwrap();
+    fs::write(root.join("zero"), "").unwrap();
+    for i in 0..50 {
+        fs::write(root.join(format!("sub/f{i}.txt")), format!("file {i}\n")).unwrap();
+    }
+    symlink("sub/mid.bin", root.join("link")).unwrap();
+    fs::set_permissions(root.join("sub/mid.bin"), fs::Permissions::from_mode(0o640)).unwrap();
+    set_mtime(&root.join("sub/deep/small.txt"), 1_577_934_245);
+}
+
+/// Asserts two trees hold the same entries, contents, symlinks, file modes
+/// and modification times.
+fn same(a: &Path, b: &Path) {
+    let mut names: Vec<_> = fs::read_dir(a).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    let mut theirs: Vec<_> = fs::read_dir(b).unwrap().map(|e| e.unwrap().file_name()).collect();
+    theirs.sort();
+    assert_eq!(names, theirs, "{} and {} differ", a.display(), b.display());
+    for n in names {
+        let (pa, pb) = (a.join(&n), b.join(&n));
+        let (ma, mb) = (fs::symlink_metadata(&pa).unwrap(), fs::symlink_metadata(&pb).unwrap());
+        assert_eq!(ma.file_type(), mb.file_type(), "{}", pb.display());
+        if ma.is_symlink() {
+            assert_eq!(fs::read_link(&pa).unwrap(), fs::read_link(&pb).unwrap());
+            continue;
+        }
+        assert_eq!(ma.mode() & 0o7777, mb.mode() & 0o7777, "{}", pb.display());
+        if ma.is_dir() {
+            same(&pa, &pb);
+        } else {
+            assert_eq!(ma.mtime(), mb.mtime(), "{}", pb.display());
+            assert!(fs::read(&pa).unwrap() == fs::read(&pb).unwrap(), "{}", pb.display());
+        }
+    }
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn local_copies_skip_what_is_unchanged_and_send_only_changes() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    tree(&src);
+    let arg = |p: &Path| format!("{}/", p.display());
+
+    run(leech(t.path()).arg(arg(&src)).arg(&dst));
+    same(&src, &dst);
+
+    let o = run(leech(t.path()).arg(arg(&src)).arg(&dst));
+    assert!(stderr(&o).contains("nothing to send"), "{}", stderr(&o));
+
+    // A small change to a big file travels as the pieces it touches.
+    let mut big = fs::read(src.join("big.bin")).unwrap();
+    big[1_500_000] ^= 0xff;
+    fs::write(src.join("big.bin"), &big).unwrap();
+    // Within the same second, a same-sized file would pass the quick check.
+    set_mtime(&src.join("big.bin"), 1_600_000_000);
+    fs::write(dst.join("extra"), "x").unwrap();
+    let o = run(leech(t.path()).args(["--json", "--delete"]).arg(arg(&src)).arg(&dst));
+    same(&src, &dst);
+    let done: serde_json::Value = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "done")
+        .unwrap();
+    assert_eq!(done["files"], 1);
+    assert_eq!(done["deleted"], 1);
+    assert!(done["downloaded"].as_u64().unwrap() < 600_000, "{done}");
+}
+
+#[test]
+fn copies_to_and_from_a_host() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("remote-home");
+    fs::create_dir(&home).unwrap();
+    let src = t.path().join("src");
+    tree(&src);
+
+    // Push: leech is installed on the host from this binary on first use.
+    run(leech(&home).arg(format!("{}/", src.display())).arg("box:pushed"));
+    same(&src, &home.join("pushed"));
+    let installed = fs::read_dir(home.join(".cache/leech/bin")).unwrap().count();
+    assert_eq!(installed, 1);
+
+    // Pull, with the directory itself rather than its contents.
+    let back = t.path().join("back");
+    run(leech(&home).arg("box:pushed").arg(&back));
+    same(&src, &back.join("pushed"));
+
+    // Through SSH, and without TLS.
+    run(leech(&home)
+        .args(["--tunnel", "--no-tls"])
+        .arg(format!("{}/", src.display()))
+        .arg("box:tunnelled"));
+    same(&src, &home.join("tunnelled"));
+
+    // One file, renamed on the way.
+    run(leech(&home).arg(src.join("sub/mid.bin")).arg("box:renamed.bin"));
+    assert_eq!(
+        fs::read(home.join("renamed.bin")).unwrap(),
+        fs::read(src.join("sub/mid.bin")).unwrap()
+    );
+
+    let o = run(leech(&home).args(["ls", "--json", "box:pushed"]));
+    let listed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn a_dry_run_lists_changes_and_makes_none() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    tree(&src);
+    let o = run(leech(t.path()).arg("-n").arg(format!("{}/", src.display())).arg(&dst));
+    assert!(!dst.exists());
+    let listing = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        listing.lines().any(|l| l.starts_with("send") && l.ends_with("big.bin")),
+        "{listing}"
+    );
+    assert!(
+        listing.lines().any(|l| l.starts_with("symlink") && l.ends_with("link")),
+        "{listing}"
+    );
+}
+
+#[test]
+fn a_directory_in_the_way_is_a_partial_transfer() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("x"), "file").unwrap();
+    fs::create_dir_all(dst.join("x")).unwrap();
+    fs::write(dst.join("x/inner"), "kept").unwrap();
+    let o = leech(t.path())
+        .arg(format!("{}/", src.display()))
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(23), "{}", stderr(&o));
+    assert!(dst.join("x/inner").exists());
+    run(leech(t.path())
+        .arg("--delete")
+        .arg(format!("{}/", src.display()))
+        .arg(&dst));
+    assert_eq!(fs::read_to_string(dst.join("x")).unwrap(), "file");
+}
+
+#[test]
+fn a_host_that_cannot_be_reached_is_an_error() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    tree(&src);
+    let o = leech(t.path())
+        .env("FAKE_SSH_FAIL", "1")
+        .args(["--retries", "0"])
+        .arg(&src)
+        .arg("box:x")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("Connection refused"), "{}", stderr(&o));
+}

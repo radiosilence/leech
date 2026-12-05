@@ -1,0 +1,631 @@
+//! Receiving: a torrent written to temporary files beside their
+//! destinations, each moved into place as soon as all of its pieces are
+//! verified.
+//!
+//! Before anything is fetched, what is already on disk is checked: a
+//! temporary file left by an interrupted transfer, or the old version of a
+//! destination file. Pieces that match are kept, so a resumed transfer
+//! fetches only what is missing and a changed file only what changed. A file
+//! whose old version matches throughout is left in place.
+
+use std::io;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Context;
+use base64::Engine as _;
+use leech_backend::{Backend, HandleCache, Kind, Local, ReadAt, RelPath};
+use leech_engine::tls::Pinned;
+use leech_engine::{
+    Bitfield, Event as TorrentEvent, FileStorage, Order, Session, Storage, Torrent, TorrentSpec, hash_piece,
+};
+use leech_torrent::Info;
+use sha2::Digest as _;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::filter::PART_SUFFIX;
+use crate::net;
+use crate::proto::{Event, Net, RecvFile, Snapshot, Started, Summary};
+
+/// A piece that fails its check this many times is given up on, with the
+/// files it holds: their source is most likely changing under the transfer.
+const MAX_HASH_FAILURES: u32 = 3;
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// Where a file's data goes until it is complete: `.name.leech.part` in the
+/// same directory, so the final rename stays on one file system.
+pub fn part_path(path: &RelPath) -> RelPath {
+    let name = path.file_name().unwrap_or("file");
+    let part = if name.len() + 1 + PART_SUFFIX.len() <= 255 {
+        format!(".{name}{PART_SUFFIX}")
+    } else {
+        let h = leech_torrent::hex(&sha2::Sha256::digest(name.as_bytes())[..8]);
+        format!(".{h}{PART_SUFFIX}")
+    };
+    path.parent()
+        .unwrap_or_default()
+        .join(&part)
+        .expect("a part file name is a valid component")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    None,
+    /// A part file from an earlier attempt.
+    Part(u64),
+    /// The destination's current version, this long.
+    Old(u64),
+}
+
+/// Reads torrent bytes from whatever is already on disk for each file.
+struct OnDisk {
+    info: Arc<Info>,
+    backend: Arc<Local>,
+    paths: Vec<Option<RelPath>>,
+    handles: HandleCache<dyn ReadAt>,
+}
+
+impl Storage for OnDisk {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        for span in self.info.spans(offset, buf.len() as u64) {
+            let dst = &mut buf[span.buf_offset as usize..(span.buf_offset + span.len) as usize];
+            if self.info.files[span.file].attr.pad {
+                dst.fill(0);
+                continue;
+            }
+            let path = self.paths[span.file].as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let h = self
+                .handles
+                .get_or_open(span.file, || Ok(Arc::from(self.backend.open_read(path)?)))?;
+            h.read_exact_at(dst, span.file_offset)?;
+        }
+        Ok(())
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// The files (padding aside) that piece `p` holds part of.
+fn files_of(info: &Info, p: u32) -> impl Iterator<Item = usize> + '_ {
+    let r = info.piece_range(p);
+    info.spans(r.start, r.end - r.start)
+        .map(|s| s.file)
+        .filter(|&f| !info.files[f].attr.pad)
+}
+
+struct Checked {
+    have: Bitfield,
+    in_place: Vec<bool>,
+}
+
+/// Works out which pieces are already on disk, copying those found in old
+/// destination files into part files. Runs on blocking threads.
+fn check(
+    info: &Arc<Info>,
+    backend: &Arc<Local>,
+    dests: &[Option<RelPath>],
+    parts: &[Option<RelPath>],
+    events: &mpsc::UnboundedSender<Event>,
+) -> io::Result<Checked> {
+    let n = info.num_pieces();
+    let existing: Vec<Existing> = (0..info.files.len())
+        .map(|f| {
+            let (Some(dest), Some(part)) = (&dests[f], &parts[f]) else {
+                return Existing::None;
+            };
+            let file_len = |p: &RelPath| {
+                backend
+                    .stat(p)
+                    .ok()
+                    .flatten()
+                    .filter(|m| m.kind == Kind::File && m.size > 0)
+                    .map(|m| m.size)
+            };
+            if let Some(len) = file_len(part) {
+                // A part file left by a transfer of another version of the
+                // file: cut or grow it to this one's length.
+                let want = info.files[f].length;
+                if len != want && backend.open_write(part).and_then(|w| w.set_len(want)).is_err() {
+                    return Existing::None;
+                }
+                Existing::Part(len.min(want))
+            } else if let Some(len) = file_len(dest) {
+                Existing::Old(len)
+            } else {
+                Existing::None
+            }
+        })
+        .collect();
+    let available = |f: usize, end: u64| match existing[f] {
+        Existing::Part(len) | Existing::Old(len) => end <= len,
+        Existing::None => false,
+    };
+    let candidates: Vec<u32> = (0..n)
+        .filter(|&p| {
+            let r = info.piece_range(p);
+            info.spans(r.start, r.end - r.start)
+                .all(|s| info.files[s.file].attr.pad || available(s.file, s.file_offset + s.len))
+        })
+        .collect();
+    let mut in_place = vec![false; info.files.len()];
+    if candidates.is_empty() {
+        return Ok(Checked {
+            have: Bitfield::new(n),
+            in_place,
+        });
+    }
+
+    let source = OnDisk {
+        info: info.clone(),
+        backend: backend.clone(),
+        paths: (0..info.files.len())
+            .map(|f| match existing[f] {
+                Existing::Part(_) => parts[f].clone(),
+                Existing::Old(_) => dests[f].clone(),
+                Existing::None => None,
+            })
+            .collect(),
+        handles: HandleCache::new(64),
+    };
+    let total: u64 = candidates.iter().map(|&p| info.piece_size(p)).sum();
+    let done = AtomicU64::new(0);
+    let next = AtomicUsize::new(0);
+    let have = Mutex::new(Bitfield::new(n));
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |t| t.get())
+        .min(candidates.len());
+    let report = |done: u64| {
+        let _ = events.send(Event::Checking { done, total });
+    };
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&p) = candidates.get(i) else { return };
+                    if let Ok(h) = hash_piece(&source, info, p)
+                        && h == info.pieces[p as usize]
+                    {
+                        have.lock().unwrap().set(p);
+                    }
+                    let d = done.fetch_add(info.piece_size(p), Ordering::Relaxed) + info.piece_size(p);
+                    if i.is_multiple_of(64) {
+                        report(d);
+                    }
+                }
+            });
+        }
+    });
+    report(total);
+    let have = have.into_inner().unwrap();
+
+    // An old file that matches throughout stays where it is; other old
+    // files lend their matching pieces to new part files.
+    for (f, e) in existing.iter().enumerate() {
+        if let Existing::Old(len) = *e {
+            let pieces = info.file_pieces(f);
+            in_place[f] = len == info.files[f].length && pieces.clone().all(|p| have.get(p));
+        }
+    }
+    let copy_to: Vec<Option<RelPath>> = (0..info.files.len())
+        .map(|f| match existing[f] {
+            Existing::Old(_) if !in_place[f] => parts[f].clone(),
+            _ => None,
+        })
+        .collect();
+    let copies: Vec<u32> = have
+        .ones()
+        .filter(|&p| files_of(info, p).any(|f| copy_to[f].is_some()))
+        .collect();
+    if !copies.is_empty() {
+        let sink = FileStorage::new(info.clone(), backend.clone(), copy_to, true);
+        let next = AtomicUsize::new(0);
+        let failed = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(copies.len()) {
+                s.spawn(|| {
+                    let mut buf = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&p) = copies.get(i) else { return };
+                        let r = info.piece_range(p);
+                        buf.resize((r.end - r.start) as usize, 0);
+                        if let Err(e) = source.read(r.start, &mut buf).and_then(|_| sink.write(r.start, &buf)) {
+                            failed.lock().unwrap().get_or_insert(e);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
+    Ok(Checked { have, in_place })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileState {
+    Pending,
+    Done,
+    Failed,
+}
+
+struct Tracked {
+    dest: RelPath,
+    part: RelPath,
+    meta: RecvFile,
+    length: u64,
+    remaining: u32,
+    in_place: bool,
+    state: FileState,
+}
+
+pub struct Receiving {
+    torrent: Torrent,
+    session: Session,
+    cancel: CancellationToken,
+    give_up: mpsc::UnboundedSender<(Vec<u32>, String)>,
+    result: watch::Receiver<Option<Result<Summary, String>>>,
+}
+
+impl Receiving {
+    /// Resolves when the transfer is over, complete or not.
+    pub async fn wait(&self) -> Result<Summary, String> {
+        let mut rx = self.result.clone();
+        let r = rx.wait_for(Option::is_some).await;
+        match r {
+            Ok(v) => v.clone().expect("waited for a result"),
+            Err(_) => Err("the transfer ended without a result".into()),
+        }
+    }
+
+    pub fn stop(&self) {
+        self.cancel.cancel();
+        self.torrent.stop();
+        self.session.shutdown();
+    }
+
+    /// Stops fetching `pieces`, failing the files in them with `reason`.
+    pub fn give_up(&self, pieces: Vec<u32>, reason: String) {
+        let _ = self.give_up.send((pieces, reason));
+    }
+}
+
+/// Starts fetching the torrent `info` (base64) into `root`.
+pub async fn receive(
+    root: &str,
+    info: &str,
+    files: Vec<RecvFile>,
+    net: &Net,
+    tls: Option<&Pinned>,
+    events: mpsc::UnboundedSender<Event>,
+) -> anyhow::Result<(Receiving, Started)> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(info)
+        .context("torrent info is not base64")?;
+    let info = Arc::new(Info::from_bytes(&raw).context("torrent info")?);
+    let real: Vec<usize> = (0..info.files.len()).filter(|&f| !info.files[f].attr.pad).collect();
+    anyhow::ensure!(
+        real.len() == files.len(),
+        "the torrent holds {} files but {} destinations were given",
+        real.len(),
+        files.len()
+    );
+    let backend = Arc::new(Local::new(crate::worker::expand(root)));
+    backend.create_dir_all(&RelPath::root())?;
+    let mut dests = vec![None; info.files.len()];
+    let mut parts = vec![None; info.files.len()];
+    let mut metas = vec![None; info.files.len()];
+    for (&f, rf) in real.iter().zip(files) {
+        anyhow::ensure!(!rf.path.is_root(), "a file cannot be received as the destination root");
+        parts[f] = Some(part_path(&rf.path));
+        dests[f] = Some(rf.path.clone());
+        metas[f] = Some(rf);
+    }
+
+    let checked = {
+        let (info, backend, events) = (info.clone(), backend.clone(), events.clone());
+        let (dests, parts) = (dests.clone(), parts.clone());
+        tokio::task::spawn_blocking(move || check(&info, &backend, &dests, &parts, &events)).await??
+    };
+
+    let paths = (0..info.files.len())
+        .map(|f| {
+            if checked.in_place[f] {
+                dests[f].clone()
+            } else {
+                parts[f].clone()
+            }
+        })
+        .collect();
+    let storage = Arc::new(FileStorage::new(info.clone(), backend.clone(), paths, true));
+    let setup = net::session(net, tls).await?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut spec = TorrentSpec::new(info.clone(), storage.clone(), checked.have.clone());
+    spec.order = Order::Sequential;
+    spec.upload = false;
+    spec.accept_incoming = setup.dial.is_none();
+    spec.stall_timeout = Duration::from_secs(30);
+    spec.events = Some(tx);
+    if let Some((_, connections)) = &setup.dial {
+        spec.connections_per_peer = *connections;
+    }
+    let torrent = setup.session.add(spec);
+    if let Some((peer, _)) = setup.dial {
+        torrent.add_peers([peer]);
+    }
+
+    let tracked: Vec<Option<Tracked>> = (0..info.files.len())
+        .map(|f| {
+            let meta = metas[f].clone()?;
+            let remaining = info.file_pieces(f).filter(|&p| !checked.have.get(p)).count() as u32;
+            Some(Tracked {
+                dest: dests[f].clone()?,
+                part: parts[f].clone()?,
+                meta,
+                length: info.files[f].length,
+                remaining,
+                in_place: checked.in_place[f],
+                state: FileState::Pending,
+            })
+        })
+        .collect();
+    let have_bytes = torrent.stats().verified_bytes;
+    let cancel = CancellationToken::new();
+    let (result_tx, result) = watch::channel(None);
+    let (give_up, give_up_rx) = mpsc::unbounded_channel();
+    let finisher = Finisher {
+        info: info.clone(),
+        backend,
+        storage,
+        torrent: torrent.clone(),
+        files: tracked,
+        events,
+        files_done: 0,
+        bytes_done: 0,
+        reconnects: 0,
+        failed: Vec::new(),
+        counted: checked.have.clone(),
+    };
+    tokio::spawn(finisher.run(rx, give_up_rx, cancel.clone(), result_tx));
+    Ok((
+        Receiving {
+            torrent,
+            session: setup.session,
+            cancel,
+            give_up,
+            result,
+        },
+        Started {
+            port: setup.port,
+            have: have_bytes,
+            total: info.payload_length(),
+        },
+    ))
+}
+
+struct Finisher {
+    info: Arc<Info>,
+    backend: Arc<Local>,
+    storage: Arc<FileStorage>,
+    torrent: Torrent,
+    files: Vec<Option<Tracked>>,
+    events: mpsc::UnboundedSender<Event>,
+    files_done: u64,
+    bytes_done: u64,
+    reconnects: u64,
+    failed: Vec<(RelPath, String)>,
+    /// Pieces counted off their files' `remaining`.
+    counted: Bitfield,
+}
+
+impl Finisher {
+    /// Counts piece `p` off its files, returning those now ready to finish.
+    fn verified(&mut self, p: u32) -> Vec<usize> {
+        if self.counted.get(p) {
+            return Vec::new();
+        }
+        self.counted.set(p);
+        let mut ready = Vec::new();
+        for f in files_of(&self.info, p) {
+            if let Some(t) = self.files[f].as_mut() {
+                t.remaining = t.remaining.saturating_sub(1);
+                if t.remaining == 0 && t.state == FileState::Pending {
+                    ready.push(f);
+                }
+            }
+        }
+        ready
+    }
+
+    async fn run(
+        mut self,
+        mut rx: mpsc::UnboundedReceiver<TorrentEvent>,
+        mut give_up: mpsc::UnboundedReceiver<(Vec<u32>, String)>,
+        cancel: CancellationToken,
+        result: watch::Sender<Option<Result<Summary, String>>>,
+    ) {
+        for f in 0..self.files.len() {
+            if self.files[f].as_ref().is_some_and(|t| t.remaining == 0) {
+                self.finish_file(f).await;
+            }
+        }
+        let mut tick = tokio::time::interval(PROGRESS_EVERY);
+        let mut error = None;
+        let mut complete = self.torrent.is_complete();
+        while !complete {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => self.progress(),
+                Some((pieces, reason)) = give_up.recv() => {
+                    for p in pieces {
+                        self.give_up(p, &reason);
+                    }
+                }
+                e = rx.recv() => match e {
+                    None => break,
+                    Some(TorrentEvent::Verified(p)) => {
+                        for f in self.verified(p) {
+                            self.finish_file(f).await;
+                        }
+                    }
+                    Some(TorrentEvent::HashFailed { piece, failures }) if failures >= MAX_HASH_FAILURES => {
+                        self.give_up(
+                            piece,
+                            "its data kept failing verification; the source probably changed during the transfer",
+                        );
+                    }
+                    Some(TorrentEvent::PeerDisconnected { .. }) => self.reconnects += 1,
+                    Some(TorrentEvent::ConnectFailed { addr, error }) => {
+                        let _ = self.events.send(Event::ConnectFailed { addr: addr.to_string(), error });
+                    }
+                    // Out of space, or nowhere to write at all: every file
+                    // would fail the same way.
+                    Some(TorrentEvent::StorageError {
+                        kind: io::ErrorKind::StorageFull | io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::QuotaExceeded,
+                        error: e,
+                        ..
+                    }) => {
+                        error = Some(e);
+                        break;
+                    }
+                    Some(TorrentEvent::StorageError { piece, error: e, .. }) => {
+                        self.give_up(piece, &format!("writing failed: {e}"));
+                    }
+                    Some(TorrentEvent::Complete) => complete = true,
+                    Some(_) => {}
+                },
+            }
+        }
+        // Pieces verified just before completion may still be queued.
+        while let Ok(e) = rx.try_recv() {
+            if let TorrentEvent::Verified(p) = e {
+                self.verified(p);
+            }
+        }
+        for f in 0..self.files.len() {
+            let pending = self.files[f].as_ref().is_some_and(|t| t.state == FileState::Pending);
+            if pending && self.files[f].as_ref().is_some_and(|t| t.remaining == 0) {
+                self.finish_file(f).await;
+            }
+        }
+        self.progress();
+        let stats = self.torrent.stats();
+        self.torrent.stop();
+        // Stopped early: whatever is left was not received.
+        for t in self.files.iter().flatten() {
+            if t.state == FileState::Pending {
+                self.failed
+                    .push((t.dest.clone(), "the transfer stopped before it was complete".into()));
+            }
+        }
+        let summary = Summary {
+            files: self.files_done,
+            bytes: self.bytes_done,
+            downloaded: stats.downloaded,
+            wasted: stats.wasted,
+            complete: error.is_none() && self.failed.is_empty(),
+            failed: std::mem::take(&mut self.failed),
+        };
+        let _ = result.send(Some(match error {
+            Some(e) => Err(format!("writing failed: {e}")),
+            None => Ok(summary),
+        }));
+    }
+
+    fn progress(&self) {
+        let s = self.torrent.stats();
+        let _ = self.events.send(Event::Progress(Snapshot {
+            verified: s.verified_bytes,
+            total: self.info.payload_length(),
+            downloaded: s.downloaded,
+            uploaded: s.uploaded,
+            rate: s.peers.iter().map(|p| p.rate_down).sum(),
+            connections: s.peers.len() as u32,
+            files_done: self.files_done,
+            files_total: self.files.iter().flatten().count() as u64,
+            wasted: s.wasted,
+            hash_failures: s.hash_failures,
+            reconnects: self.reconnects,
+        }));
+    }
+
+    async fn finish_file(&mut self, f: usize) {
+        let Some(t) = self.files[f].as_mut() else { return };
+        if t.state != FileState::Pending {
+            return;
+        }
+        let (backend, storage) = (self.backend.clone(), self.storage.clone());
+        let (dest, part, meta, in_place) = (t.dest.clone(), t.part.clone(), t.meta.clone(), t.in_place);
+        let r = tokio::task::spawn_blocking(move || {
+            storage.close(f);
+            let at = if in_place { &dest } else { &part };
+            backend.set_mode(at, meta.mode & 0o7777)?;
+            backend.set_mtime(at, meta.mtime)?;
+            if !in_place {
+                backend.rename(&part, &dest)?;
+                storage.set_path(f, Some(dest.clone()));
+            }
+            io::Result::Ok(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
+        let t = self.files[f].as_mut().expect("tracked above");
+        match r {
+            Ok(()) => {
+                t.state = FileState::Done;
+                self.files_done += 1;
+                self.bytes_done += t.length;
+                let _ = self.events.send(Event::FileDone {
+                    path: t.dest.clone(),
+                    size: t.length,
+                });
+            }
+            Err(e) => {
+                t.state = FileState::Failed;
+                let error = format!("moving into place: {e}");
+                self.failed.push((t.dest.clone(), error.clone()));
+                let _ = self.events.send(Event::FileFailed {
+                    path: t.dest.clone(),
+                    error,
+                });
+            }
+        }
+    }
+
+    /// Stops fetching `piece` and fails the files in it, with every piece
+    /// that held only failed files.
+    fn give_up(&mut self, piece: u32, reason: &str) {
+        let doomed: Vec<usize> = files_of(&self.info, piece).collect();
+        for &f in &doomed {
+            let Some(t) = self.files[f].as_mut() else { continue };
+            if t.state != FileState::Pending {
+                continue;
+            }
+            t.state = FileState::Failed;
+            let error = reason.to_string();
+            self.failed.push((t.dest.clone(), error.clone()));
+            let _ = self.events.send(Event::FileFailed {
+                path: t.dest.clone(),
+                error,
+            });
+        }
+        let mut unwant = vec![piece];
+        for &f in &doomed {
+            for p in self.info.file_pieces(f) {
+                let only_failed = files_of(&self.info, p)
+                    .all(|g| self.files[g].as_ref().is_none_or(|t| t.state == FileState::Failed));
+                if only_failed {
+                    unwant.push(p);
+                }
+            }
+        }
+        self.torrent.unwant(unwant);
+    }
+}

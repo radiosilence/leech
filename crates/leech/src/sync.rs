@@ -1,0 +1,825 @@
+//! Copying a tree, or one file, from one place to another, rsync style.
+//!
+//! Each side is an [`Endpoint`]: a worker in this process for a local path,
+//! `leech serve` over SSH for a remote one. Both are scanned, the plan is
+//! worked out here, and the sender hashes what has to go into a private
+//! torrent that the receiver fetches. The host always listens and this
+//! process always dials, directly (or through a proxy) when the host's port
+//! can be reached and through SSH when it cannot.
+//!
+//! An attempt that loses the SSH connection, or moves no data for too long,
+//! is started again from the scan: finished files are then unchanged, and
+//! the receiver resumes the rest from its part files.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use leech_backend::{Kind, RelPath};
+use leech_engine::{Connector, PeerAddr};
+use serde::Serialize;
+use tokio::sync::mpsc;
+
+use crate::location::{self, Location};
+use crate::plan::{self, PlanOptions};
+use crate::proto::{
+    ApplyReply, BuildReply, Entry, Event, FilterSpec, HelloReply, ManifestReply, Net, Op, RecvFile, Request, RouteSpec,
+    Started, StatReply, Summary,
+};
+use crate::remote::{Endpoint, Lost, Ssh};
+use crate::worker::Worker;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub delete: bool,
+    pub checksum: bool,
+    pub dry_run: bool,
+    pub exclude: Vec<String>,
+    /// Connections to open to the peer.
+    pub connections: usize,
+    /// Pinned TLS on peer connections.
+    pub tls: bool,
+    /// `socks5://…` or `http://…` for peer connections.
+    pub proxy: Option<String>,
+    /// Carry peer connections inside SSH from the start.
+    pub tunnel: bool,
+    /// The remote shell command, `ssh` and its options.
+    pub rsh: Vec<String>,
+    /// The port the host listens on (0 for any).
+    pub port: u16,
+    /// The address to dial the host at, instead of its SSH host name.
+    pub connect: Option<String>,
+    pub remote_leech: Option<String>,
+    pub retries: u32,
+    /// An attempt that moves no data for this long is started again.
+    pub stall: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            delete: false,
+            checksum: false,
+            dry_run: false,
+            exclude: Vec::new(),
+            connections: 4,
+            tls: true,
+            proxy: None,
+            tunnel: false,
+            rsh: vec!["ssh".into()],
+            port: 0,
+            connect: None,
+            remote_leech: None,
+            retries: 5,
+            stall: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Before any data has arrived, an attempt is given this long.
+const FIRST_DATA: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Src,
+    Dst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Connecting,
+    Scanning,
+    Hashing,
+    Checking,
+    Transferring,
+    Finishing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Send,
+    Delete,
+    Mkdir,
+    Symlink,
+    Empty,
+}
+
+/// What a sync tells whoever shows its progress.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Report {
+    Phase {
+        phase: Phase,
+    },
+    Planned {
+        files: u64,
+        bytes: u64,
+        unchanged: u64,
+        deleted: u64,
+    },
+    /// A change a dry run would make.
+    Change {
+        change: Change,
+        path: String,
+        size: u64,
+    },
+    Event {
+        side: Side,
+        event: Event,
+    },
+    Note {
+        message: String,
+    },
+    Warning {
+        message: String,
+    },
+    Retry {
+        attempt: u32,
+        retries: u32,
+        error: String,
+        wait: u64,
+    },
+}
+
+pub type Reporter = Arc<dyn Fn(Report) + Send + Sync>;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Outcome {
+    /// Files whose content was sent (or would be, in a dry run).
+    pub files: u64,
+    pub bytes: u64,
+    /// Bytes that crossed the network.
+    pub downloaded: u64,
+    pub unchanged: u64,
+    pub deleted: u64,
+    /// Paths that could not be copied, or changed, with why.
+    pub failed: Vec<(String, String)>,
+    /// Parts of either tree that could not be listed.
+    pub errors: Vec<String>,
+    pub dry_run: bool,
+    pub attempts: u32,
+    pub seconds: f64,
+}
+
+impl Outcome {
+    pub fn complete(&self) -> bool {
+        self.failed.is_empty() && self.errors.is_empty()
+    }
+}
+
+/// Nothing moved for too long.
+#[derive(Debug, thiserror::Error)]
+#[error("no data moved for {}s{}", .secs, .last_error.as_ref().map(|e| format!(" (last connection error: {e})")).unwrap_or_default())]
+pub struct Stalled {
+    secs: u64,
+    last_error: Option<String>,
+}
+
+fn retryable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Lost>() || c.is::<Stalled>())
+}
+
+/// What an attempt got done before it failed, counted from its events.
+#[derive(Debug, Default, Clone, Copy)]
+struct Tally {
+    files: u64,
+    bytes: u64,
+    downloaded: u64,
+}
+
+pub async fn run(src: &Location, dst: &Location, opts: &Options, report: Reporter) -> anyhow::Result<Outcome> {
+    if src.is_remote() && dst.is_remote() {
+        bail!("copying between two hosts is not supported: run leech on one of them");
+    }
+    let start = Instant::now();
+    let mut tunnel = opts.tunnel;
+    let mut attempt = 0;
+    // Work done by attempts that failed: the last one finds those files
+    // unchanged.
+    let mut carried = Tally::default();
+    loop {
+        attempt += 1;
+        let tally = Arc::new(Mutex::new(Tally::default()));
+        match once(src, dst, opts, &report, &mut tunnel, &tally).await {
+            Ok(mut o) => {
+                o.attempts = attempt;
+                o.seconds = start.elapsed().as_secs_f64();
+                o.files += carried.files;
+                o.bytes += carried.bytes;
+                o.downloaded += carried.downloaded;
+                o.unchanged = o.unchanged.saturating_sub(carried.files);
+                return Ok(o);
+            }
+            Err(e) if attempt <= opts.retries && retryable(&e) => {
+                let t = *tally.lock().unwrap();
+                carried.files += t.files;
+                carried.bytes += t.bytes;
+                carried.downloaded += t.downloaded;
+                let wait = (2u64 << (attempt - 1).min(4)).min(30);
+                report(Report::Retry {
+                    attempt,
+                    retries: opts.retries,
+                    error: format!("{e:#}"),
+                    wait,
+                });
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn open(
+    loc: &Location,
+    side: Side,
+    opts: &Options,
+    events: &mpsc::UnboundedSender<(Side, Event)>,
+    report: &Reporter,
+) -> anyhow::Result<Endpoint> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let forward = events.clone();
+    tokio::spawn(async move {
+        while let Some(e) = rx.recv().await {
+            if forward.send((side, e)).is_err() {
+                break;
+            }
+        }
+    });
+    match loc {
+        Location::Local(_) => Ok(Endpoint::Local(Worker::new(tx)?)),
+        Location::Remote { host, .. } => {
+            let ssh = Ssh::new(&opts.rsh, host, opts.remote_leech.clone());
+            let report = report.clone();
+            let note = move |message| report(Report::Note { message });
+            Ok(Endpoint::Remote(ssh.connect(tx, &note).await?))
+        }
+    }
+}
+
+/// When data last moved, for the stall watchdog.
+struct Liveness {
+    state: Mutex<LiveState>,
+}
+
+struct LiveState {
+    downloaded: u64,
+    since: Instant,
+    any: bool,
+    last_error: Option<String>,
+}
+
+impl Liveness {
+    fn new() -> Liveness {
+        Liveness {
+            state: Mutex::new(LiveState {
+                downloaded: 0,
+                since: Instant::now(),
+                any: false,
+                last_error: None,
+            }),
+        }
+    }
+
+    fn reset(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.since = Instant::now();
+        s.downloaded = 0;
+        s.any = false;
+    }
+
+    fn saw(&self, downloaded: u64) {
+        let mut s = self.state.lock().unwrap();
+        if downloaded > s.downloaded {
+            s.downloaded = downloaded;
+            s.since = Instant::now();
+            s.any = true;
+        }
+    }
+
+    /// Resolves once nothing has moved for too long.
+    async fn stalled(&self, after: Duration) -> (Stalled, bool) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let s = self.state.lock().unwrap();
+            let limit = if s.any { after } else { FIRST_DATA.min(after) };
+            if s.since.elapsed() >= limit {
+                return (
+                    Stalled {
+                        secs: limit.as_secs(),
+                        last_error: s.last_error.clone(),
+                    },
+                    s.any,
+                );
+            }
+        }
+    }
+}
+
+/// Passes events on, and acts on those that need it.
+async fn pump(
+    mut rx: mpsc::UnboundedReceiver<(Side, Event)>,
+    dst: Arc<Endpoint>,
+    live: Arc<Liveness>,
+    tally: Arc<Mutex<Tally>>,
+    report: Reporter,
+) {
+    while let Some((side, event)) = rx.recv().await {
+        match &event {
+            Event::Progress(s) if side == Side::Dst => {
+                live.saw(s.downloaded);
+                tally.lock().unwrap().downloaded = s.downloaded;
+            }
+            Event::FileDone { size, .. } if side == Side::Dst => {
+                let mut t = tally.lock().unwrap();
+                t.files += 1;
+                t.bytes += size;
+            }
+            Event::ConnectFailed { error, .. } => {
+                live.state.lock().unwrap().last_error = Some(error.clone());
+            }
+            Event::Unreadable { piece, error } if side == Side::Src => {
+                let req = Request::GiveUp {
+                    pieces: vec![*piece],
+                    reason: format!("the sender could not read it: {error}"),
+                };
+                let dst = dst.clone();
+                tokio::spawn(async move {
+                    let _ = dst.call(req).await;
+                });
+                continue;
+            }
+            _ => {}
+        }
+        report(Report::Event { side, event });
+    }
+}
+
+async fn once(
+    src: &Location,
+    dst: &Location,
+    opts: &Options,
+    report: &Reporter,
+    tunnel: &mut bool,
+    tally: &Arc<Mutex<Tally>>,
+) -> anyhow::Result<Outcome> {
+    report(Report::Phase {
+        phase: Phase::Connecting,
+    });
+    let (events, rx) = mpsc::unbounded_channel();
+    let (s, d) = tokio::try_join!(
+        open(src, Side::Src, opts, &events, report),
+        open(dst, Side::Dst, opts, &events, report)
+    )?;
+    let (s, d) = (Arc::new(s), Arc::new(d));
+    let live = Arc::new(Liveness::new());
+    let pump = tokio::spawn(pump(rx, d.clone(), live.clone(), tally.clone(), report.clone()));
+    let result = Copy {
+        src,
+        dst,
+        s: &s,
+        d: &d,
+        opts,
+        report,
+        live: &live,
+    }
+    .run(tunnel)
+    .await;
+    tokio::join!(s.close(), d.close());
+    pump.abort();
+    result
+}
+
+/// Where the two sides' trees are.
+struct Roots {
+    /// The directory holding what is sent.
+    src: String,
+    /// The directory it goes into.
+    dst: String,
+    /// For one file: its name below `src`, and below `dst`.
+    single: Option<(RelPath, RelPath)>,
+    src_stat: StatReply,
+    /// What is at the destination root (or file) now.
+    dst_stat: Option<StatReply>,
+}
+
+impl Roots {
+    fn src_name(&self, p: &RelPath) -> RelPath {
+        match &self.single {
+            Some((s, d)) if p == d => s.clone(),
+            _ => p.clone(),
+        }
+    }
+
+    fn dst_name(&self, p: &RelPath) -> RelPath {
+        match &self.single {
+            Some((s, d)) if p == s => d.clone(),
+            _ => p.clone(),
+        }
+    }
+}
+
+fn entry(path: &RelPath, s: &StatReply) -> Entry {
+    Entry {
+        path: path.clone(),
+        kind: s.kind,
+        size: s.size,
+        mtime: s.mtime,
+        mode: s.mode,
+        target: s.target.clone(),
+    }
+}
+
+fn shown(p: &RelPath) -> String {
+    if p.is_root() { ".".into() } else { p.to_string() }
+}
+
+fn shown_all(v: Vec<(RelPath, String)>) -> impl Iterator<Item = (String, String)> {
+    v.into_iter().map(|(p, e)| (shown(&p), e))
+}
+
+struct Copy<'a> {
+    src: &'a Location,
+    dst: &'a Location,
+    s: &'a Endpoint,
+    d: &'a Endpoint,
+    opts: &'a Options,
+    report: &'a Reporter,
+    live: &'a Liveness,
+}
+
+impl Copy<'_> {
+    fn phase(&self, phase: Phase) {
+        (self.report)(Report::Phase { phase });
+    }
+
+    async fn stat(e: &Endpoint, path: &str, follow: bool) -> anyhow::Result<Option<StatReply>> {
+        e.get(Request::Stat {
+            path: path.to_string(),
+            follow,
+        })
+        .await
+    }
+
+    /// Works out the roots by rsync's rules: a source directory named with a
+    /// trailing slash has its contents copied into the destination, one
+    /// without goes inside it; a file goes into a destination directory, or
+    /// becomes the destination.
+    async fn roots(&self) -> anyhow::Result<Roots> {
+        let (sp, dp) = (self.src.path(), self.dst.path());
+        let st = Self::stat(self.s, sp, sp.ends_with('/'))
+            .await?
+            .with_context(|| format!("{}: no such file or directory", self.src))?;
+        match st.kind {
+            Kind::Dir => {
+                let dst_root = match location::base_name(sp) {
+                    Some(name) if !sp.ends_with('/') => location::join(location::trim_slashes(dp), name),
+                    _ => dp.to_string(),
+                };
+                let ds = Self::stat(self.d, &dst_root, true).await?;
+                if ds.as_ref().is_some_and(|d| d.kind != Kind::Dir) {
+                    bail!("{}: exists and is not a directory", self.dst.with_path(dst_root));
+                }
+                Ok(Roots {
+                    src: sp.to_string(),
+                    dst: dst_root,
+                    single: None,
+                    src_stat: st,
+                    dst_stat: ds,
+                })
+            }
+            Kind::File | Kind::Symlink => {
+                let name = location::base_name(sp).with_context(|| format!("{}: not a file name", self.src))?;
+                let at = Self::stat(self.d, dp, true).await?;
+                let into = dp.is_empty() || dp.ends_with('/') || at.as_ref().is_some_and(|a| a.kind == Kind::Dir);
+                let (dir, dst_name) = if into {
+                    (dp.to_string(), name.to_string())
+                } else {
+                    let n = location::base_name(dp).with_context(|| format!("{}: not a file name", self.dst))?;
+                    (location::parent_of(dp), n.to_string())
+                };
+                let existing = Self::stat(self.d, &location::join(&dir, &dst_name), false).await?;
+                Ok(Roots {
+                    src: location::parent_of(sp),
+                    dst: dir,
+                    single: Some((RelPath::new(name)?, RelPath::new(&dst_name)?)),
+                    src_stat: st,
+                    dst_stat: existing,
+                })
+            }
+            Kind::Other => bail!("{}: not a regular file, directory or symlink", self.src),
+        }
+    }
+
+    async fn run(&self, tunnel: &mut bool) -> anyhow::Result<Outcome> {
+        let (sh, dh): (HelloReply, HelloReply) =
+            tokio::try_join!(self.s.get(Request::Hello), self.d.get(Request::Hello))?;
+        self.phase(Phase::Scanning);
+        let roots = self.roots().await?;
+
+        let mut errors = Vec::new();
+        let mut src_listing_failed = false;
+        let (src_entries, dst_entries) = match &roots.single {
+            Some((_, name)) => (
+                vec![entry(name, &roots.src_stat)],
+                roots.dst_stat.iter().map(|d| entry(name, d)).collect(),
+            ),
+            None => {
+                let filter = FilterSpec {
+                    exclude: self.opts.exclude.clone(),
+                };
+                let src_req = Request::Manifest {
+                    root: roots.src.clone(),
+                    filter: filter.clone(),
+                };
+                let dst_req = Request::Manifest {
+                    root: roots.dst.clone(),
+                    filter,
+                };
+                let (sm, dm) = tokio::try_join!(self.s.get::<ManifestReply>(src_req), async {
+                    match roots.dst_stat {
+                        Some(_) => self.d.get::<ManifestReply>(dst_req).await,
+                        None => Ok(ManifestReply::default()),
+                    }
+                })?;
+                src_listing_failed = !sm.errors.is_empty();
+                let src_at = self.src.with_path(roots.src.clone());
+                let dst_at = self.dst.with_path(roots.dst.clone());
+                errors.extend(sm.errors.iter().map(|e| format!("{src_at}: {e}")));
+                errors.extend(dm.errors.iter().map(|e| format!("{dst_at}: {e}")));
+                let root = RelPath::root();
+                let mut se = vec![entry(&root, &roots.src_stat)];
+                se.extend(sm.entries);
+                let mut de: Vec<Entry> = roots.dst_stat.iter().map(|d| entry(&root, d)).collect();
+                de.extend(dm.entries);
+                (se, de)
+            }
+        };
+
+        let mut plan = plan::plan(
+            &src_entries,
+            &dst_entries,
+            PlanOptions {
+                delete: self.opts.delete,
+                checksum: self.opts.checksum,
+            },
+        );
+        if src_listing_failed && plan.deleted > 0 {
+            plan.after.retain(|op| !matches!(op, Op::Remove { .. }));
+            plan.deleted = 0;
+            (self.report)(Report::Warning {
+                message: "not deleting anything: part of the source could not be listed".into(),
+            });
+        }
+        (self.report)(Report::Planned {
+            files: plan.send.len() as u64,
+            bytes: plan.bytes,
+            unchanged: plan.unchanged,
+            deleted: plan.deleted,
+        });
+        let mut outcome = Outcome {
+            unchanged: plan.unchanged,
+            failed: shown_all(std::mem::take(&mut plan.skipped)).collect(),
+            errors,
+            dry_run: self.opts.dry_run,
+            ..Outcome::default()
+        };
+
+        if self.opts.dry_run {
+            for e in &plan.send {
+                (self.report)(Report::Change {
+                    change: Change::Send,
+                    path: shown(&e.path),
+                    size: e.size,
+                });
+            }
+            for op in plan.before.iter().chain(&plan.after) {
+                let (change, path) = match op {
+                    Op::Mkdir { path } => (Change::Mkdir, path),
+                    Op::Remove { path } => (Change::Delete, path),
+                    Op::Symlink { path, .. } => (Change::Symlink, path),
+                    Op::Empty { path } => (Change::Empty, path),
+                    Op::SetMeta { .. } => continue,
+                };
+                (self.report)(Report::Change {
+                    change,
+                    path: shown(path),
+                    size: 0,
+                });
+            }
+            outcome.files = plan.send.len() as u64;
+            outcome.bytes = plan.bytes;
+            outcome.deleted = plan.deleted;
+            return Ok(outcome);
+        }
+
+        if !plan.before.is_empty() {
+            let r: ApplyReply = self
+                .d
+                .get(Request::Apply {
+                    root: roots.dst.clone(),
+                    ops: std::mem::take(&mut plan.before),
+                })
+                .await?;
+            outcome.failed.extend(shown_all(r.failed));
+        }
+        if !plan.send.is_empty() {
+            let summary = self.transfer(&roots, &plan.send, &sh, &dh, tunnel).await?;
+            outcome.files = summary.files;
+            outcome.bytes = summary.bytes;
+            outcome.downloaded = summary.downloaded;
+            outcome.failed.extend(shown_all(summary.failed));
+        }
+        self.phase(Phase::Finishing);
+        if !plan.after.is_empty() {
+            let r: ApplyReply = self
+                .d
+                .get(Request::Apply {
+                    root: roots.dst.clone(),
+                    ops: plan.after,
+                })
+                .await?;
+            outcome.deleted = plan.deleted.saturating_sub(r.failed.len() as u64);
+            outcome.failed.extend(shown_all(r.failed));
+        }
+        Ok(outcome)
+    }
+
+    fn remote_ssh(&self) -> Option<Ssh> {
+        [self.src, self.dst]
+            .into_iter()
+            .find_map(|l| l.host())
+            .map(|host| Ssh::new(&self.opts.rsh, host, self.opts.remote_leech.clone()))
+    }
+
+    /// The address and route to reach the host's listener on `port` by.
+    async fn route(&self, ssh: &Ssh, port: u16, tunnel: &mut bool) -> anyhow::Result<(String, RouteSpec)> {
+        let through_ssh = || {
+            (
+                format!("localhost:{port}"),
+                RouteSpec::Command {
+                    argv: ssh.tunnel_argv(),
+                },
+            )
+        };
+        if *tunnel {
+            return Ok(through_ssh());
+        }
+        let host = match &self.opts.connect {
+            Some(h) => h.clone(),
+            None => ssh.hostname().await,
+        };
+        let addr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let spec = match &self.opts.proxy {
+            Some(url) => RouteSpec::Proxy { url: url.clone() },
+            None => RouteSpec::Direct,
+        };
+        let connector = Connector {
+            route: crate::net::route(&spec)?,
+            tls: None,
+            timeout: Duration::from_secs(5),
+        };
+        let peer: PeerAddr = addr.parse()?;
+        match connector.connect(&peer).await {
+            Ok(_) => Ok((addr, spec)),
+            Err(e) if ssh.is_ssh() => {
+                (self.report)(Report::Note {
+                    message: format!("cannot reach {addr} ({e}); carrying the transfer over SSH"),
+                });
+                *tunnel = true;
+                Ok(through_ssh())
+            }
+            Err(e) => bail!("cannot reach {addr}: {e}"),
+        }
+    }
+
+    async fn transfer(
+        &self,
+        roots: &Roots,
+        send: &[Entry],
+        sh: &HelloReply,
+        dh: &HelloReply,
+        tunnel: &mut bool,
+    ) -> anyhow::Result<Summary> {
+        self.phase(Phase::Hashing);
+        let built: BuildReply = self
+            .s
+            .get(Request::Build {
+                root: roots.src.clone(),
+                files: send.iter().map(|e| roots.src_name(&e.path)).collect(),
+            })
+            .await?;
+        let skipped: Vec<(RelPath, String)> = built
+            .skipped
+            .into_iter()
+            .map(|(p, e)| (roots.dst_name(&p), e))
+            .collect();
+        if built.files.is_empty() {
+            return Ok(Summary {
+                failed: skipped,
+                ..Summary::default()
+            });
+        }
+        let files: Vec<RecvFile> = built
+            .files
+            .iter()
+            .map(|e| RecvFile {
+                path: roots.dst_name(&e.path),
+                mtime: e.mtime,
+                mode: e.mode,
+            })
+            .collect();
+        let tls = |peer: &HelloReply| self.opts.tls.then(|| peer.fingerprint.clone());
+        let connections = self.opts.connections.max(1);
+        let receive = |net: Net, tls: Option<String>| Request::Receive {
+            root: roots.dst.clone(),
+            info: built.info.clone(),
+            files: files.clone(),
+            net,
+            tls,
+        };
+        let listen = |tunnel: bool| Net::Listen {
+            bind: if tunnel {
+                format!("127.0.0.1:{}", self.opts.port)
+            } else {
+                format!("[::]:{}", self.opts.port)
+            },
+        };
+        let port_of = |s: Started| s.port.context("the listening side did not say on which port");
+
+        self.phase(Phase::Checking);
+        match (self.remote_ssh(), self.src.is_remote()) {
+            (None, _) => {
+                let net = Net::Listen {
+                    bind: "127.0.0.1:0".into(),
+                };
+                let port = port_of(self.d.get(receive(net, None)).await?)?;
+                self.s
+                    .call(Request::Seed {
+                        net: Net::Dial {
+                            addr: format!("127.0.0.1:{port}"),
+                            route: RouteSpec::Direct,
+                            connections,
+                        },
+                        tls: None,
+                    })
+                    .await?;
+            }
+            (Some(ssh), true) => {
+                let port = port_of(
+                    self.s
+                        .get(Request::Seed {
+                            net: listen(*tunnel),
+                            tls: tls(dh),
+                        })
+                        .await?,
+                )?;
+                let (addr, route) = self.route(&ssh, port, tunnel).await?;
+                let net = Net::Dial {
+                    addr,
+                    route,
+                    connections,
+                };
+                self.d.call(receive(net, tls(sh))).await?;
+            }
+            (Some(ssh), false) => {
+                let port = port_of(self.d.get(receive(listen(*tunnel), tls(sh))).await?)?;
+                let (addr, route) = self.route(&ssh, port, tunnel).await?;
+                self.s
+                    .call(Request::Seed {
+                        net: Net::Dial {
+                            addr,
+                            route,
+                            connections,
+                        },
+                        tls: tls(dh),
+                    })
+                    .await?;
+            }
+        }
+
+        self.phase(Phase::Transferring);
+        self.live.reset();
+        let mut summary: Summary = tokio::select! {
+            r = self.d.get(Request::Wait) => r?,
+            // In a pull, nothing waits on the host while the data moves.
+            e = self.s.lost() => return Err(e),
+            (stalled, any) = self.live.stalled(self.opts.stall) => {
+                // Nothing at all came through: the direct path is blocked
+                // somewhere past the port check, so go through SSH next time.
+                if !any && self.remote_ssh().is_some_and(|s| s.is_ssh()) {
+                    *tunnel = true;
+                }
+                return Err(stalled.into());
+            }
+        };
+        summary.failed.extend(skipped);
+        Ok(summary)
+    }
+}

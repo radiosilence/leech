@@ -1,0 +1,1 @@
+- **Nothing to install on hosts.** A host without a matching leech is sent a copy of the running binary over the SSH connection, kept in `~/.cache/leech/bin` for later runs.

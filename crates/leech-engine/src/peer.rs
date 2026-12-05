@@ -425,7 +425,11 @@ impl Conn {
                 let block = match read {
                     Ok(block) => block,
                     Err(e) => {
-                        t.emit(Event::StorageError(format!("reading piece {}: {e}", b.piece)));
+                        t.emit(Event::StorageError {
+                            piece: b.piece,
+                            kind: e.kind(),
+                            error: e.to_string(),
+                        });
                         if fast {
                             let _ = ctrl.send(Message::Reject(b));
                         }

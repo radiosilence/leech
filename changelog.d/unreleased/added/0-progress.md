@@ -1,0 +1,1 @@
+- **Progress and JSON output.** Redrawn progress lines on a terminal, plain lines otherwise, and `--json` for one event per line on stdout.
