@@ -158,12 +158,12 @@ async fn seed(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let missing: Vec<u32> = (0..info.num_pieces()).filter(|&p| !have.get(p)).collect();
     let mut spec = TorrentSpec::new(info, storage, have);
+    // Pieces it lacks (those of a pick shared with files left out) are not
+    // fetched while seeding.
+    spec.unwanted = missing;
     spec.events = Some(tx);
     spec.limit = limit.map(|r| Arc::new(leech_engine::RateLimit::new(r)));
     let torrent = session.add(spec);
-    // Pieces it lacks (those of a pick shared with files left out) are not
-    // fetched while seeding.
-    torrent.unwant(missing);
     let port = session.local_addr().map(|a| a.port());
     if let Some(d) = dht {
         d.feed(torrent.clone(), port);
@@ -386,6 +386,12 @@ fn umask() -> u32 {
 /// Where each received file of `info` goes below the destination directory.
 fn destinations(info: &Info) -> anyhow::Result<Vec<RecvFile>> {
     info.validate_paths()?;
+    // Such a name is where a picked fetch of another torrent keeps its record.
+    anyhow::ensure!(
+        !(info.name.starts_with('.') && info.name.ends_with(recv::EDGES_SUFFIX)),
+        "the torrent's name {:?} is reserved",
+        info.name
+    );
     let mask = umask();
     let mut seen = HashSet::new();
     let mut out = Vec::new();

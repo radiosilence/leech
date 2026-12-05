@@ -770,12 +770,8 @@ impl Copy<'_> {
             return Ok((src, dst));
         }
         let chosen = pick.choose(pick::candidates(pick, &src), chooser).await?;
-        Ok(pick::narrow(src, dst, &chosen, |p, dir| {
-            if dir {
-                pick.matches_dir(p)
-            } else {
-                pick.matches(p) && !pick.unticked(p.as_str())
-            }
+        Ok(pick::narrow(src, dst, &chosen, |p| {
+            pick.matches(p) && !pick.unticked(p.as_str())
         }))
     }
 

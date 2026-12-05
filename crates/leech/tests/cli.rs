@@ -809,6 +809,9 @@ fn shares_and_gets_a_public_torrent() {
     // Only the picked files' pieces are fetched; the part files holding the
     // edges of the files left out are removed.
     let picked = t.path().join("picked");
+    // A part file of a file left out, there before the pick, is kept.
+    fs::create_dir_all(picked.join("src/sub")).unwrap();
+    fs::write(picked.join("src/sub/.f0.txt.leech.part"), "x").unwrap();
     run(leech(t.path())
         .args(["get", "--no-dht", "--pick", "sub/f1*.txt", "--pick", "/big.bin"])
         .arg(&torrent)
@@ -819,7 +822,9 @@ fn shares_and_gets_a_public_torrent() {
     want.push("src/sub/f1.txt".into());
     want.sort();
     let mut kept = want.clone();
-    kept.insert(0, "src/.leech-pick".into());
+    kept.insert(0, ".src.leech-pick".into());
+    kept.push("src/sub/.f0.txt.leech.part".into());
+    kept.sort();
     assert_eq!(files(&picked), kept);
     // The directory made only for a neighbour's part file is gone too.
     assert!(!picked.join("src/sub/deep").exists());
@@ -863,6 +868,21 @@ fn shares_and_gets_a_public_torrent() {
         .unwrap();
     assert_eq!(done["downloaded"], 0, "{done}");
     assert_eq!(files(&picked), kept);
+
+    // Over a complete fetch of the whole torrent, the files left out lend
+    // their bytes to the pieces shared with those picked.
+    let o = run(leech(t.path())
+        .args(["get", "--json", "--no-dht", "--pick", "sub/f1*.txt"])
+        .arg(&torrent)
+        .arg(&out)
+        .args(["--peer", &format!("127.0.0.1:{port}")]));
+    let done: serde_json::Value = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "done")
+        .unwrap();
+    assert_eq!(done["downloaded"], 0, "{done}");
+    same(&src, &out.join("src"));
 }
 
 #[test]

@@ -142,7 +142,7 @@ impl Checklist {
                     if here { '>' } else { ' ' },
                     if *t { 'x' } else { ' ' },
                     units::bytes(item.size),
-                    item.path
+                    printable(&item.path)
                 );
                 (here, line)
             })
@@ -171,6 +171,12 @@ impl Checklist {
     }
 }
 
+/// `s` with control characters, which a torrent's names may carry, shown
+/// as `?` rather than sent to the terminal.
+fn printable(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 /// Puts the terminal back however the checklist ends.
 struct Screen;
 
@@ -191,7 +197,11 @@ pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>>
     let _screen = Screen;
     terminal::enable_raw_mode()?;
     loop {
-        let (w, h) = terminal::size().unwrap_or((80, 24));
+        // A terminal that reports no size is taken as the usual one.
+        let (w, h) = match terminal::size() {
+            Ok((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => (80, 24),
+        };
         let (width, height) = ((w as usize).max(20), (h as usize).max(4));
         list.draw(&mut err, width, height)?;
         while !event::poll(Duration::from_millis(100))? {
@@ -269,6 +279,15 @@ mod tests {
         assert_eq!(Key::from_event(ctrl_c), Some(Key::Cancel));
         let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
         assert_eq!(Key::from_event(c), None);
+    }
+
+    #[test]
+    fn control_characters_are_not_drawn() {
+        let l = Checklist::new(vec![Item {
+            path: "a\x1b[2Jb\n".into(),
+            size: 1,
+        }]);
+        assert!(l.lines(1)[0].1.ends_with("a?[2Jb?"));
     }
 
     #[test]

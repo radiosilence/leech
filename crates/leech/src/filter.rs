@@ -66,12 +66,15 @@ impl Filter {
     }
 
     /// Whether `path` (relative to the transfer root) of kind `kind` is left
-    /// out. leech's own temporary files always are.
+    /// out. leech's own part files and pick records always are.
     pub fn excludes(&self, path: &RelPath, kind: Kind) -> bool {
         let Some(name) = path.file_name() else {
             return false;
         };
-        if name.starts_with('.') && name.ends_with(PART_SUFFIX) && kind == Kind::File {
+        if name.starts_with('.')
+            && (name.ends_with(PART_SUFFIX) || name.ends_with(crate::recv::EDGES_SUFFIX))
+            && kind == Kind::File
+        {
             return true;
         }
         self.matches(path, kind)
@@ -123,5 +126,6 @@ mod tests {
         let f = filter(&[]);
         assert!(f.excludes(&rel("d/.big.iso.leech.part"), Kind::File));
         assert!(!f.excludes(&rel("d/big.iso.leech.part"), Kind::File));
+        assert!(f.excludes(&rel(".show.leech-pick"), Kind::File));
     }
 }
