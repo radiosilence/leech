@@ -145,6 +145,9 @@ pub struct Stats {
     pub hash_failures: u64,
     pub connect_failures: u64,
     pub peers: Vec<PeerStats>,
+    /// Pieces in progress, with the bytes of each received but not yet
+    /// verified.
+    pub partial: Vec<(u32, u64)>,
     /// Peer addresses known, connected or not.
     pub known_addrs: usize,
 }
@@ -352,6 +355,7 @@ impl Torrent {
             hash_failures: t.hash_failures.load(Ordering::Relaxed),
             connect_failures: t.connect_failures.load(Ordering::Relaxed),
             known_addrs: s.addrs.len(),
+            partial: s.picker.received().filter(|&(_, b)| b > 0).collect(),
             peers: s
                 .peers
                 .iter()

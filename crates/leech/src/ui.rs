@@ -160,20 +160,28 @@ fn file_lines(s: &Snapshot, lines: &mut Vec<Status>) {
 }
 
 /// Lines for the busiest connections, then a count of the rest.
+/// Rows are kept within 80 columns: when every connection goes to the same
+/// host, only its port is shown, and a rate only for a direction that moves.
 fn conn_lines(s: &Snapshot, lines: &mut Vec<Status>) {
+    let host = |a: &str| a.rsplit_once(':').map_or(a.to_string(), |(h, _)| h.to_string());
+    let shared = s.peers.split_first().is_some_and(|(first, rest)| {
+        let h = host(&first.addr);
+        rest.iter().all(|p| host(&p.addr) == h)
+    });
     for (i, p) in s.peers.iter().take(CONNS_SHOWN).enumerate() {
-        let mut line = Status::detail(
-            None,
-            format!(
-                "{}  {}{}  ↓ {}  ↑ {}  {}",
-                p.addr,
-                p.route,
-                if p.tls { " tls" } else { "" },
-                units::rate(p.rate_down),
-                units::rate(p.rate_up),
-                p.state()
-            ),
-        );
+        let addr = match p.addr.rsplit_once(':') {
+            Some((_, port)) if shared => format!(":{port}"),
+            _ => p.addr.clone(),
+        };
+        let mut rest = format!("{addr}  {}", p.state());
+        if p.rate_down > 0 {
+            rest.push_str(&format!("  ↓ {}", units::rate(p.rate_down)));
+        }
+        if p.rate_up > 0 {
+            rest.push_str(&format!("  ↑ {}", units::rate(p.rate_up)));
+        }
+        rest.push_str(&format!("  {}{}", p.route, if p.tls { " tls" } else { "" }));
+        let mut line = Status::detail(None, rest);
         if i == 0 {
             line.label = "conns";
         }
@@ -417,13 +425,20 @@ impl View {
                             "copying"
                         },
                         Some((s.verified, s.total)),
-                        format!(
-                            "{} / {}  {}  eta {eta}  {} conn",
-                            units::bytes(s.verified),
-                            units::bytes(s.total),
-                            units::rate(s.rate),
-                            s.connections
-                        ),
+                        {
+                            let mut rest = format!(
+                                "{} / {}  {}  eta {eta}",
+                                units::bytes(s.verified),
+                                units::bytes(s.total),
+                                units::rate(s.rate),
+                            );
+                            // The connection lines below count them on a
+                            // terminal.
+                            if self.style != Style::Tty || s.peers.is_empty() {
+                                rest.push_str(&format!("  {} conn", s.connections));
+                            }
+                            rest
+                        },
                     ),
                     Status::new(
                         "files",
@@ -514,7 +529,7 @@ impl View {
             let mut used = 12;
             let _ = write!(err, "{:>10}  ", label.cyan());
             if let Some((done, total)) = *bar {
-                let cells = (width / 4).clamp(10, 30);
+                let cells = (width / 5).clamp(10, 30);
                 let full = if total == 0 {
                     cells
                 } else {
@@ -599,8 +614,8 @@ mod tests {
         assert!(rests[2].ends_with("f0"), "{rests:#?}");
         assert_eq!(rests[6], "6 more in progress");
         assert_eq!(lines[7].label, "conns");
-        assert!(rests[7].starts_with("127.0.0.1:7000  command tls"), "{rests:#?}");
-        assert!(rests[7].ends_with("receiving"), "{rests:#?}");
+        // One host for all: only the port, and only the rate that moves.
+        assert_eq!(rests[7], ":7000  receiving  ↓ 1.00 kB/s  command tls");
         assert_eq!(rests[11], "2 more");
         assert_eq!(lines.iter().filter(|l| !l.detail).count(), 2);
 
@@ -611,5 +626,21 @@ mod tests {
         v.phase = Some(Phase::Seeding);
         v.snap = busy_snapshot(0, 3);
         assert_eq!(v.status().len(), 1 + 3);
+    }
+
+    #[test]
+    fn connection_rows_fit_eighty_columns() {
+        let mut v = View::new(Style::Tty, false);
+        v.phase = Some(Phase::Transferring);
+        v.snap = busy_snapshot(1, 2);
+        v.snap.peers[1].addr = "[2001:db8::1]:40123".into();
+        v.snap.peers[1].rate_down = 123_456_789;
+        let lines = v.status();
+        // Hosts differ, so the full address is kept.
+        let conn = &lines[4].rest;
+        assert!(conn.starts_with("[2001:db8::1]:40123  receiving"), "{conn}");
+        assert!(12 + conn.width() <= 79, "{conn}");
+        // The totals leave the connection count to the rows below.
+        assert!(!lines[0].rest.contains("conn"), "{}", lines[0].rest);
     }
 }

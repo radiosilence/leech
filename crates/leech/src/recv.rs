@@ -90,6 +90,31 @@ impl Storage for OnDisk {
     }
 }
 
+/// The bytes received of each file from `partial`, pieces in progress with
+/// the bytes of each received, taking each piece to fill from its start:
+/// near enough, since blocks are asked for in order.
+fn partial_bytes(info: &Info, partial: &[(u32, u64)]) -> Vec<(usize, u64)> {
+    let mut out: Vec<(usize, u64)> = Vec::new();
+    for &(p, mut bytes) in partial {
+        let r = info.piece_range(p);
+        for s in info.spans(r.start, r.end - r.start) {
+            if bytes == 0 {
+                break;
+            }
+            let n = s.len.min(bytes);
+            bytes -= n;
+            if info.files[s.file].attr.pad {
+                continue;
+            }
+            match out.iter_mut().find(|o| o.0 == s.file) {
+                Some(o) => o.1 += n,
+                None => out.push((s.file, n)),
+            }
+        }
+    }
+    out
+}
+
 /// The files (padding aside) that piece `p` holds part of.
 fn files_of(info: &Info, p: u32) -> impl Iterator<Item = usize> + '_ {
     let r = info.piece_range(p);
@@ -625,22 +650,33 @@ impl Finisher {
         }));
     }
 
-    /// The busiest files in progress, smoothing each one's rate.
-    fn active_files(&mut self) -> Vec<FileProgress> {
+    /// The busiest files in progress, smoothing each one's rate, and how
+    /// many there are. A file's progress counts verified pieces and the
+    /// bytes received of `partial`, the pieces in progress, so a file
+    /// smaller than a piece still shows as it arrives.
+    fn active_files(&mut self, partial: &[(u32, u64)]) -> (Vec<FileProgress>, u64) {
         let secs = self.last_report.elapsed().as_secs_f64();
         self.last_report = Instant::now();
-        let mut busy: Vec<(u64, u64, usize)> = Vec::with_capacity(self.active.len());
-        for &f in &self.active {
-            let Some(t) = self.files[f].as_mut() else { continue };
+        let arriving = partial_bytes(&self.info, partial);
+        let mut busy: Vec<(u64, u64, usize)> = Vec::with_capacity(self.active.len() + arriving.len());
+        let extra = |f: usize| arriving.iter().find(|a| a.0 == f).map_or(0, |a| a.1);
+        let fresh = arriving.iter().map(|a| a.0).filter(|f| !self.active.contains(f));
+        for f in self.active.iter().copied().chain(fresh) {
+            let Some(t) = self.files[f].as_mut().filter(|t| t.state == FileState::Pending) else {
+                continue;
+            };
+            let done = (t.done + extra(f)).min(t.length);
             if secs > 0.0 {
-                let now = (t.done - t.reported) as f64 / secs;
+                let now = done.saturating_sub(t.reported) as f64 / secs;
                 t.rate += (now - t.rate) * 0.3;
             }
-            t.reported = t.done;
-            busy.push((t.rate as u64, t.done, f));
+            t.reported = done;
+            busy.push((t.rate as u64, done, f));
         }
         busy.sort_unstable_by(|a, b| b.cmp(a));
-        busy.into_iter()
+        let count = busy.len() as u64;
+        let list = busy
+            .into_iter()
             .take(ACTIVE_FILES)
             .filter_map(|(rate, done, f)| {
                 let t = self.files[f].as_ref()?;
@@ -651,12 +687,13 @@ impl Finisher {
                     rate,
                 })
             })
-            .collect()
+            .collect();
+        (list, count)
     }
 
     fn progress(&mut self) {
-        let active = self.active_files();
         let s = self.torrent.stats();
+        let (active, files_active) = self.active_files(&s.partial);
         let _ = self.events.send(Event::Progress(Snapshot {
             verified: s.verified_bytes,
             total: self.info.payload_length(),
@@ -670,7 +707,7 @@ impl Finisher {
             wasted: s.wasted,
             hash_failures: s.hash_failures,
             reconnects: self.reconnects,
-            files_active: self.active.len() as u64,
+            files_active,
             active,
             peers: PeerProgress::list(&s.peers),
         }));
@@ -756,5 +793,51 @@ impl Finisher {
             }
         }
         self.torrent.unwant(unwant);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leech_torrent::create::{self, Options, Progress, SourceFile};
+
+    struct Zeros;
+
+    impl create::Source for Zeros {
+        fn read_at(&self, _file: usize, _offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.fill(0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bytes_arriving_are_spread_over_the_files_of_their_piece() {
+        let files: Vec<SourceFile> = [("a", 40_000), ("b", 30_000), ("c", 50_000)]
+            .into_iter()
+            .map(|(name, length)| SourceFile {
+                path: vec![name.into()],
+                length,
+                executable: false,
+                mtime: None,
+                identity: None,
+            })
+            .collect();
+        let mut opts = Options::new("t");
+        opts.piece_length = Some(64 * 1024);
+        opts.align_at = u64::MAX;
+        let info = create::build(&files, &opts, &Zeros, None, &Progress::default())
+            .unwrap()
+            .info;
+        assert_eq!(info.num_pieces(), 2);
+
+        // Piece 0 holds all of a and the start of b.
+        assert_eq!(partial_bytes(&info, &[(0, 50_000)]), vec![(0, 40_000), (1, 10_000)]);
+        // Piece 1, the rest of b and all of c, received in full.
+        let tail = info.piece_size(1);
+        assert_eq!(
+            partial_bytes(&info, &[(1, tail)]),
+            vec![(1, 70_000 - 64 * 1024), (2, 50_000)]
+        );
+        assert!(partial_bytes(&info, &[]).is_empty());
     }
 }

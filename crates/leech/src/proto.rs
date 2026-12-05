@@ -361,7 +361,9 @@ impl PeerProgress {
     /// The busiest `PEERS_SHOWN` of `peers`, busiest first.
     pub fn list(peers: &[leech_engine::PeerStats]) -> Vec<PeerProgress> {
         let mut order: Vec<&leech_engine::PeerStats> = peers.iter().collect();
-        order.sort_unstable_by_key(|p| std::cmp::Reverse(p.rate_down + p.rate_up));
+        // Ties keep the order of their connections, so equal rows do not
+        // swap places from one report to the next.
+        order.sort_by_key(|p| (std::cmp::Reverse(p.rate_down + p.rate_up), p.conn));
         order
             .into_iter()
             .take(PEERS_SHOWN)
