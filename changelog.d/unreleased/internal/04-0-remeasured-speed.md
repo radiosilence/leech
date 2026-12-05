@@ -1,0 +1,1 @@
+- **The README's measured speed is corrected.** Repeated, interleaved runs show one connection filling a 100 MB/s path with a 16 ms round trip, as plain TCP does; the earlier figure of about half was a single run that could not be reproduced.
