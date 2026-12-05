@@ -280,7 +280,7 @@ fn serve_stops_when_the_other_end_goes_quiet() {
     fs::copy(env!("CARGO_BIN_EXE_leech"), &exe).unwrap();
     let mut child = Command::new(&exe)
         .args(["serve", "--stdio", "--unlink"])
-        .env("LEECH_SERVE_SILENCE", "2")
+        .env("LEECH_SILENCE", "2")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -380,11 +380,37 @@ fn a_transfer_starts_again_when_the_host_session_is_gone() {
     assert!(out.status.success(), "{err}");
     assert!(err.contains("attempts"), "{err}");
     assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
-    // The killed session could not remove its files. Once they are old
-    // enough not to belong to a session still starting, the next session
-    // started removes them.
+    // The killed session could not remove its files; the session that
+    // replaced it, claiming the same run, removed them.
+    eventually("every session to stop", || host_sessions(home) == 0);
+    assert_eq!(session_files(home), Vec::<String>::new());
+}
+
+#[test]
+fn a_killed_session_is_cleared_by_the_next_one_started() {
+    let t = short_home();
+    let home = t.path();
+    let src = home.join("big.bin");
+    fs::write(&src, bytes(24_000_000, 21)).unwrap();
+    let mut first = leech(home)
+        .args(["--limit", "8M"])
+        .arg(&src)
+        .arg("sweep:a.bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually("the transfer to start", || home.join(".a.bin.leech.part").exists());
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let bin = home.join(".cache/leech/bin");
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-f", &format!("{}/leech-.* serve", bin.display())])
+        .status();
+    eventually("every session to stop", || host_sessions(home) == 0);
     let left = session_files(home);
     assert!(left.iter().any(|f| f.ends_with(".sock")), "{left:?}");
+    // Old enough not to belong to a session that is still starting.
     for f in &left {
         let path = home.join(".cache/leech/sessions").join(f);
         assert!(
@@ -396,7 +422,7 @@ fn a_transfer_starts_again_when_the_host_session_is_gone() {
                 .success()
         );
     }
-    run(leech(home).arg(&src).arg("reboot:again.bin"));
+    run(leech(home).arg(&src).arg("sweep:b.bin"));
     eventually("every session to stop", || host_sessions(home) == 0);
     assert_eq!(session_files(home), Vec::<String>::new());
 }

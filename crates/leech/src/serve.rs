@@ -479,14 +479,21 @@ mod session {
                 {
                     continue;
                 }
-                let _ = std::fs::write(dir.join(format!("{other}.taken")), "");
-                if let Ok(mut s) = UnixStream::connect(dir.join(format!("{other}.sock"))) {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                    let _ = s.write_all(b"{\"id\":0,\"op\":\"bye\"}\n");
-                    // It closes the connection as it stops.
-                    let _ = std::io::copy(&mut s, &mut std::io::sink());
+                match UnixStream::connect(dir.join(format!("{other}.sock"))) {
+                    Ok(mut s) => {
+                        let _ = std::fs::write(dir.join(format!("{other}.taken")), "");
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = s.write_all(b"{\"id\":0,\"op\":\"bye\"}\n");
+                        // It closes the connection as it stops.
+                        let _ = std::io::copy(&mut s, &mut std::io::sink());
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    // Killed before it could clean up: nobody to tell.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => remove_files(dir, other),
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
-                let _ = std::fs::remove_file(&path);
             }
         }
         let _ = std::fs::write(dir.join(format!("{id}.{kind}")), value);
