@@ -11,7 +11,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped whenever a message changes shape. Both ends must agree.
-pub const PROTOCOL: &str = "leech/1";
+pub const PROTOCOL: &str = "leech/2";
+
+/// How often the control channel carries a heartbeat (a blank line) to
+/// `leech serve`.
+pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long `leech serve` waits on a silent control channel before taking
+/// the other end to be gone, stopping and cleaning up.
+pub const SILENCE: std::time::Duration = std::time::Duration::from_secs(90);
 /// The line `leech serve --stdio` prints first: `LEECH-HELLO <protocol> <version> <os> <arch>`.
 pub const HELLO: &str = "LEECH-HELLO";
 

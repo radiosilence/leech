@@ -1,14 +1,16 @@
 //! `leech serve --stdio`: the far end of a transfer, speaking the control
 //! protocol on stdin and stdout. It stops whatever it was doing when stdin
-//! closes, which is how a dropped SSH connection reaches it; part files stay
-//! behind for the next attempt to resume from.
+//! closes, or stays silent for [`SILENCE`] (the other end sends a heartbeat
+//! more often than that): a host that loses the network may not see SSH
+//! close for hours. Part files stay behind for the next attempt to resume
+//! from.
 
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::proto::{ClientMsg, HELLO, PROTOCOL, ServerMsg};
+use crate::proto::{ClientMsg, HELLO, PROTOCOL, SILENCE, ServerMsg};
 use crate::worker::Worker;
 
 /// The first line written, before any protocol message.
@@ -21,7 +23,14 @@ pub fn hello_line() -> String {
     )
 }
 
-pub async fn stdio() -> anyhow::Result<()> {
+pub async fn stdio(unlink: bool) -> anyhow::Result<()> {
+    if unlink {
+        // A binary sent for this run alone is removed now: the running
+        // process keeps it open, and nothing is left however it ends.
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::fs::remove_file(exe);
+        }
+    }
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let worker = Arc::new(Worker::new(events_tx)?);
     let (out_tx, mut out) = mpsc::unbounded_channel::<ServerMsg>();
@@ -60,7 +69,24 @@ pub async fn stdio() -> anyhow::Result<()> {
     });
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
+    // Shorter in tests.
+    let silence = std::env::var("LEECH_SERVE_SILENCE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(SILENCE, std::time::Duration::from_secs);
+    loop {
+        let line = match tokio::time::timeout(silence, lines.next_line()).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                eprintln!(
+                    "leech serve: no word from the other end for {}s; stopping",
+                    silence.as_secs()
+                );
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }

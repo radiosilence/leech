@@ -277,6 +277,10 @@ enum Cmd {
         /// Print the protocol version and exit.
         #[arg(long)]
         protocol: bool,
+        /// Delete this executable once started (for a copy sent for one
+        /// run).
+        #[arg(long, hide = true)]
+        unlink: bool,
     },
 }
 
@@ -341,12 +345,16 @@ fn autoloadable(code: &str) -> String {
 async fn run(cli: Cli) -> ExitCode {
     let result = match cli.command {
         Some(Cmd::Completions { shell }) => completions(&shell),
-        Some(Cmd::Serve { stdio, protocol }) => {
+        Some(Cmd::Serve {
+            stdio,
+            protocol,
+            unlink,
+        }) => {
             if protocol {
                 println!("{}", proto::PROTOCOL);
                 Ok(ExitCode::SUCCESS)
             } else if stdio {
-                serve::stdio().await.map(|()| ExitCode::SUCCESS)
+                serve::stdio(unlink).await.map(|()| ExitCode::SUCCESS)
             } else {
                 Err(anyhow::anyhow!("leech serve needs --stdio"))
             }

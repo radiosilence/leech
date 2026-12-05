@@ -105,6 +105,7 @@ Exit status is 0 when everything was copied, 23 when some files were not (as rsy
 
 - Each file is written to `.name.leech.part` beside its destination and renamed into place once all its pieces are verified, so a destination file is never half-written.
 - When the SSH connection drops, or no data moves for `--stall` seconds (120), the attempt is started again after a wait that grows to 30 seconds, for as long as leech is left running, as a BitTorrent client would. `--retries N` gives up instead after N attempts in a row that moved no data, for scripts that must finish. Finished files are then unchanged, and part files are checked and resumed. Running the same command again after an interruption does the same. Errors that another attempt cannot fix, such as an unknown host, refused authentication or a missing source, end the copy at once.
+- The far end hears from this one at least every 15 seconds. A host that loses the network may not notice SSH closing for hours, so `leech serve` stops by itself after 90 seconds without a word, rather than lingering beside the one the next attempt starts. A binary sent with `--no-keep` deletes itself as soon as it starts, so nothing is left behind however the run ends.
 - A piece that fails verification three times, or that the sender can no longer read, fails the files it holds rather than the whole transfer: the source is most likely changing under it.
 
 ## Networking

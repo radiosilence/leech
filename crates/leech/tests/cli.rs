@@ -273,6 +273,32 @@ fn watch_carries_changes_until_stopped() {
 }
 
 #[test]
+fn serve_stops_when_the_other_end_goes_quiet() {
+    let t = tempfile::tempdir().unwrap();
+    // A copy of the binary, standing in for one sent for a single run.
+    let exe = t.path().join("leech-once");
+    fs::copy(env!("CARGO_BIN_EXE_leech"), &exe).unwrap();
+    let mut child = Command::new(&exe)
+        .args(["serve", "--stdio", "--unlink"])
+        .env("LEECH_SERVE_SILENCE", "2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Held open but silent, as a dead link looks from the host.
+    let _stdin = child.stdin.take();
+    eventually("the binary to remove itself", || !exe.exists());
+    let child = std::cell::RefCell::new(child);
+    eventually("serve to stop", || child.borrow_mut().try_wait().unwrap().is_some());
+    let mut child = child.into_inner();
+    let mut err = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+    assert!(err.contains("no word from the other end"), "{err}");
+    let _ = child.wait();
+}
+
+#[test]
 fn shares_and_gets_a_public_torrent() {
     use std::io::{BufRead, BufReader};
     let t = tempfile::tempdir().unwrap();

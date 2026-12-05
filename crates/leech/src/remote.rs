@@ -124,7 +124,7 @@ impl Ssh {
             )
         } else {
             "t=$(mktemp \"${TMPDIR:-/tmp}/leech.XXXXXX\") && head -c \"$n\" | $z > \"$t\" && chmod 755 \"$t\" \
-             && \"$t\" serve --protocol >/dev/null 2>&1 && {{ \"$t\" serve --stdio; rm -f \"$t\"; exit; }}; \
+             && \"$t\" serve --protocol >/dev/null 2>&1 && {{ \"$t\" serve --stdio --unlink; rm -f \"$t\"; exit; }}; \
              rm -f \"$t\"; echo LEECH-FAILED"
                 .replace("{{", "{")
                 .replace("}}", "}")
@@ -305,9 +305,29 @@ impl Ssh {
                 inner.closed.cancel();
             });
         }
+        let stdin = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
+        {
+            // A blank line now and then tells the host this end is still
+            // there: `leech serve` gives up on a silent control channel.
+            let (stdin, closed) = (stdin.clone(), inner.closed.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(crate::proto::HEARTBEAT);
+                loop {
+                    tokio::select! {
+                        _ = closed.cancelled() => break,
+                        _ = tick.tick() => {}
+                    }
+                    let mut guard = stdin.lock().await;
+                    let Some(s) = guard.as_mut() else { break };
+                    if s.write_all(b"\n").await.is_err() || s.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         Ok(Remote {
             inner,
-            stdin: tokio::sync::Mutex::new(Some(stdin)),
+            stdin,
             child: Mutex::new(child),
             next: AtomicU64::new(1),
         })
@@ -366,7 +386,7 @@ struct Shared {
 /// `leech serve` running on a host.
 pub struct Remote {
     inner: Arc<Shared>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     child: Mutex<Child>,
     next: AtomicU64,
 }
