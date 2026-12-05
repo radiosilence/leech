@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.4
+
+### Fixed
+
+- **Progress lines no longer pile up when wider than the terminal.** Status lines are clipped at the terminal's edge instead of wrapping, so each redraw replaces the last; before, a line that wrapped left a broken copy of itself behind.
+- **`leech completions zsh` works as a completion file.** Saved on `fpath` and autoloaded by the first tab, it completes at once instead of only registering itself for the next tab; sourced, it registers as before.
+
 ## 0.0.3
 
 ### Added
