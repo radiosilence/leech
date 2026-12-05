@@ -166,6 +166,70 @@ fn copies_to_and_from_a_host() {
     assert_eq!(listed.as_array().unwrap().len(), 5);
 }
 
+/// The files below `root`, sorted.
+fn files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                out.push(p.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn pick_copies_only_the_matches() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("remote-home");
+    fs::create_dir(&home).unwrap();
+    let src = t.path().join("src");
+    tree(&src);
+
+    // Not on a terminal, every match is taken without asking.
+    run(leech(&home)
+        .args(["--pick", "*.bin"])
+        .arg(format!("{}/", src.display()))
+        .arg("box:picked"));
+    assert_eq!(files(&home.join("picked")), ["big.bin", "sub/mid.bin"]);
+
+    // From the host, a directory pattern taking what is below it.
+    let back = t.path().join("back");
+    run(leech(&home)
+        .args(["--pick", "deep/", "--pick", "f1.txt"])
+        .arg(format!("{}/", src.display()))
+        .arg("box:pulled"));
+    run(leech(&home).arg("box:pulled/").arg(&back));
+    assert_eq!(files(&back), ["sub/deep/small.txt", "sub/f1.txt"]);
+
+    // --delete removes stale matches and nothing outside the pick.
+    let dst = t.path().join("dst");
+    fs::create_dir_all(dst.join("sub")).unwrap();
+    fs::write(dst.join("stale.bin"), "old").unwrap();
+    fs::write(dst.join("keep.txt"), "mine").unwrap();
+    fs::write(dst.join("sub/f2.txt"), "mine too").unwrap();
+    run(leech(&home)
+        .args(["--pick", "*.bin", "--delete"])
+        .arg(format!("{}/", src.display()))
+        .arg(&dst));
+    assert_eq!(files(&dst), ["big.bin", "keep.txt", "sub/f2.txt", "sub/mid.bin"]);
+
+    let o = leech(&home)
+        .args(["--pick", "*.nothing"])
+        .arg(&src)
+        .arg(t.path().join("none"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("--pick matches nothing"), "{}", stderr(&o));
+}
+
 #[test]
 fn a_dry_run_lists_changes_and_makes_none() {
     let t = tempfile::tempdir().unwrap();
@@ -741,6 +805,27 @@ fn shares_and_gets_a_public_torrent() {
         .arg(&torrent)
         .arg(&again));
     same(&src, &again.join("src"));
+
+    // Only the picked files' pieces are fetched; the part files holding the
+    // edges of the files left out are removed.
+    let picked = t.path().join("picked");
+    run(leech(t.path())
+        .args(["get", "--no-dht", "--pick", "sub/f1*.txt", "--pick", "/big.bin"])
+        .arg(&torrent)
+        .arg(&picked)
+        .args(["--peer", &format!("127.0.0.1:{port}")]));
+    let mut want = vec!["src/big.bin".to_string()];
+    want.extend((10..20).map(|i| format!("src/sub/f{i}.txt")));
+    want.push("src/sub/f1.txt".into());
+    want.sort();
+    assert_eq!(files(&picked), want);
+    for f in &want {
+        assert_eq!(
+            fs::read(picked.join(f)).unwrap(),
+            fs::read(t.path().join(f)).unwrap(),
+            "{f}"
+        );
+    }
 
     // Everything is already there: nothing crosses the network.
     let o = run(leech(t.path()).args(["get", "--json", "--no-dht", magnet]).arg(&out));

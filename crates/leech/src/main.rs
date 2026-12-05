@@ -2,12 +2,14 @@
 //! data as a private BitTorrent transfer over several connections, with SSH
 //! only carrying the negotiation.
 
+mod checklist;
 mod complete;
 mod filter;
 mod hashcache;
 mod install;
 mod location;
 mod net;
+mod pick;
 mod plan;
 mod proto;
 mod public;
@@ -87,6 +89,11 @@ struct CopyArgs {
     /// Leave out paths matching PATTERN (rsync style; may be repeated).
     #[arg(long, value_name = "PATTERN")]
     exclude: Vec<String>,
+    /// Copy only the files matching PATTERN (rsync style, as --exclude; may
+    /// be repeated). On a terminal the matches are listed to untick what is
+    /// not wanted. With --delete, nothing outside the pick is deleted.
+    #[arg(long, value_name = "PATTERN")]
+    pick: Vec<String>,
     /// After copying, keep watching the source (which must be local) and
     /// copy again whenever it changes, until interrupted. With --delete,
     /// removals are carried over too.
@@ -255,6 +262,11 @@ enum Cmd {
         /// Keep sharing it once complete, until interrupted.
         #[arg(long)]
         seed: bool,
+        /// Fetch only the files matching PATTERN (rsync style; may be
+        /// repeated), matched below the torrent's top directory. On a
+        /// terminal the matches are listed to untick what is not wanted.
+        #[arg(long, value_name = "PATTERN")]
+        pick: Vec<String>,
         /// Connect to peers through a proxy: socks5://host:port or
         /// http://host:port. Nothing listens for peers then.
         #[arg(long, env = "LEECH_PROXY", value_name = "URL")]
@@ -409,7 +421,7 @@ async fn run(cli: Cli) -> ExitCode {
                 torrent_file: torrent,
                 swarm: swarm.swarming(),
             };
-            return public_command(&out, ("share", "shared"), async |report, stop| {
+            return public_command(&out, ("share", "shared"), async |report, _, stop| {
                 public::share(&opts, &report, stop).await
             })
             .await;
@@ -419,20 +431,29 @@ async fn run(cli: Cli) -> ExitCode {
             dest,
             peer,
             seed,
+            pick,
             proxy,
             swarm,
             out,
         }) => {
+            let pick = match picking(&pick) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("leech: {e:#}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let opts = public::GetOptions {
                 source,
                 dest,
                 peers: peer,
                 proxy,
                 seed,
+                pick,
                 swarm: swarm.swarming(),
             };
-            return public_command(&out, ("get", "got"), async |report, stop| {
-                public::get(&opts, &report, stop).await
+            return public_command(&out, ("get", "got"), async |report, chooser, stop| {
+                public::get(&opts, &report, chooser, stop).await
             })
             .await;
         }
@@ -442,6 +463,14 @@ async fn run(cli: Cli) -> ExitCode {
         eprintln!("leech: {e:#}");
         ExitCode::FAILURE
     })
+}
+
+/// `--pick`'s patterns, if any were given.
+fn picking(patterns: &[String]) -> anyhow::Result<Option<std::sync::Arc<pick::Pick>>> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(std::sync::Arc::new(pick::Pick::new(patterns)?)))
 }
 
 fn rsh_argv(rsh: &str) -> anyhow::Result<Vec<String>> {
@@ -464,9 +493,15 @@ async fn copy(a: CopyArgs) -> ExitCode {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
+    let pick = match picking(&a.pick) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
     let src = Location::parse(a.src.as_deref().unwrap_or_default());
     let dst = Location::parse(a.dst.as_deref().unwrap_or_default());
-    let opts = sync::Options {
+    let mut opts = sync::Options {
+        pick,
+        chooser: None,
         delete: a.delete,
         checksum: a.checksum,
         dry_run: a.dry_run,
@@ -490,6 +525,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
             .unwrap_or_else(fail);
     }
     let ui = Ui::start(style, a.out.verbose);
+    opts.chooser = ui.chooser();
     let result = tokio::select! {
         r = sync::run(&src, &dst, &opts, ui.reporter()) => Some(r),
         _ = stop_requested() => None,
@@ -519,16 +555,23 @@ async fn watching(
     // Watching starts before the first copy, so a change made during it
     // is not missed.
     let mut watcher = watch::Watcher::new(std::path::Path::new(path), filter)?;
+    let mut opts = opts.clone();
     loop {
         let ui = Ui::start(style, verbose);
+        opts.chooser = ui.chooser();
         let result = tokio::select! {
-            r = sync::run(src, dst, opts, ui.reporter()) => Some(r),
+            r = sync::run(src, dst, &opts, ui.reporter()) => Some(r),
             _ = stop_requested() => None,
         };
         let shown = ui.finish().await;
         let Some(result) = result else {
             return Ok(ExitCode::SUCCESS);
         };
+        if let Err(e) = &result
+            && pick::cancelled(e)
+        {
+            return Ok(finish(result, style, &shown, ("send", "sent")));
+        }
         let _ = finish(result, style, &shown, ("send", "sent"));
         if style == Style::Tty {
             eprintln!("watching {src} for changes (ctrl-c to stop)");
@@ -545,7 +588,11 @@ async fn watching(
 async fn public_command(
     out: &OutputArgs,
     verbs: (&str, &str),
-    run: impl AsyncFnOnce(sync::Reporter, tokio_util::sync::CancellationToken) -> anyhow::Result<Outcome>,
+    run: impl AsyncFnOnce(
+        sync::Reporter,
+        Option<pick::Chooser>,
+        tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Outcome>,
 ) -> ExitCode {
     let style = Style::pick(out.json, out.quiet);
     let ui = Ui::start(style, out.verbose);
@@ -557,7 +604,7 @@ async fn public_command(
             stop.cancel();
         })
     };
-    let result = run(ui.reporter(), stop).await;
+    let result = run(ui.reporter(), ui.chooser(), stop).await;
     on_signal.abort();
     let shown = ui.finish().await;
     finish(result, style, &shown, verbs)
@@ -589,6 +636,10 @@ fn finish(result: anyhow::Result<Outcome>, style: Style, shown: &HashSet<String>
     match result {
         Err(e) if e.is::<public::Interrupted>() => {
             eprintln!("leech: interrupted; run the same command again to resume");
+            ExitCode::from(INTERRUPTED)
+        }
+        Err(e) if pick::cancelled(&e) => {
+            eprintln!("leech: nothing picked");
             ExitCode::from(INTERRUPTED)
         }
         Err(e) => {

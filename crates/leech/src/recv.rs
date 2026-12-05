@@ -90,7 +90,7 @@ impl Storage for OnDisk {
 }
 
 /// The files (padding aside) that piece `p` holds part of.
-fn files_of(info: &Info, p: u32) -> impl Iterator<Item = usize> + '_ {
+pub fn files_of(info: &Info, p: u32) -> impl Iterator<Item = usize> + '_ {
     let r = info.piece_range(p);
     info.spans(r.start, r.end - r.start)
         .map(|s| s.file)
@@ -114,7 +114,7 @@ fn check(
     let n = info.num_pieces();
     let existing: Vec<Existing> = (0..info.files.len())
         .map(|f| {
-            let (Some(dest), Some(part)) = (&dests[f], &parts[f]) else {
+            let Some(part) = &parts[f] else {
                 return Existing::None;
             };
             let file_len = |p: &RelPath| {
@@ -133,7 +133,7 @@ fn check(
                     return Existing::None;
                 }
                 Existing::Part(len.min(want))
-            } else if let Some(len) = file_len(dest) {
+            } else if let Some(len) = dests[f].as_ref().and_then(file_len) {
                 Existing::Old(len)
             } else {
                 Existing::None
@@ -340,7 +340,7 @@ pub async fn receive(
         public: false,
         limit,
     };
-    receive_from(root, info, files, swarm, events).await
+    receive_from(root, info, files.into_iter().map(Some).collect(), swarm, events).await
 }
 
 /// The files of `info` that are received: padding and symlinks are not.
@@ -349,11 +349,15 @@ pub fn received_files(info: &Info) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// Starts fetching `info` into `root` from `swarm`, the i-th of
-/// [`received_files`] going to `files[i]`.
+/// [`received_files`] going to `files[i]`, or left out where that is
+/// `None`. Only the pieces of the files received are fetched. Those shared
+/// with a file left out are written to its part file, as they must be
+/// whole to be verified, and that part file is removed once the transfer
+/// is complete, unless it was there before.
 pub async fn receive_from(
     root: &str,
     info: Arc<Info>,
-    files: Vec<RecvFile>,
+    files: Vec<Option<RecvFile>>,
     swarm: Swarm,
     events: mpsc::UnboundedSender<Event>,
 ) -> anyhow::Result<(Receiving, Started)> {
@@ -370,11 +374,47 @@ pub async fn receive_from(
     let mut parts = vec![None; info.files.len()];
     let mut metas = vec![None; info.files.len()];
     for (&f, rf) in real.iter().zip(files) {
+        let Some(rf) = rf else { continue };
         anyhow::ensure!(!rf.path.is_root(), "a file cannot be received as the destination root");
         parts[f] = Some(part_path(&rf.path));
         dests[f] = Some(rf.path.clone());
         metas[f] = Some(rf);
     }
+
+    let mut wanted = Bitfield::new(info.num_pieces());
+    for p in 0..info.num_pieces() {
+        if files_of(&info, p).any(|f| dests[f].is_some()) {
+            wanted.set(p);
+        }
+    }
+    let mut spill = Vec::new();
+    for p in wanted.ones() {
+        for f in files_of(&info, p) {
+            if dests[f].is_none() && parts[f].is_none() && !info.files[f].attr.symlink {
+                let part = part_path(&RelPath::from_components(&info.file_dest(f))?);
+                let existed = backend.stat(&part).ok().flatten().is_some();
+                if !existed {
+                    spill.push(part.clone());
+                }
+                parts[f] = Some(part);
+            }
+        }
+    }
+    let unwanted: Vec<u32> = (0..info.num_pieces()).filter(|&p| !wanted.get(p)).collect();
+    let total = if unwanted.is_empty() {
+        info.payload_length()
+    } else {
+        wanted
+            .ones()
+            .map(|p| {
+                let r = info.piece_range(p);
+                info.spans(r.start, r.end - r.start)
+                    .filter(|s| !info.files[s.file].attr.pad)
+                    .map(|s| s.len)
+                    .sum::<u64>()
+            })
+            .sum()
+    };
 
     let checked = {
         let (info, backend, events) = (info.clone(), backend.clone(), events.clone());
@@ -406,6 +446,9 @@ pub async fn receive_from(
     spec.events = Some(tx);
     spec.limit = swarm.limit.map(|r| Arc::new(leech_engine::RateLimit::new(r)));
     let torrent = swarm.session.add(spec);
+    if !unwanted.is_empty() {
+        torrent.unwant(unwanted);
+    }
     torrent.add_peers(swarm.peers);
 
     let tracked: Vec<Option<Tracked>> = (0..info.files.len())
@@ -439,6 +482,8 @@ pub async fn receive_from(
         reconnects: 0,
         failed: Vec::new(),
         counted: checked.have.clone(),
+        total,
+        spill,
     };
     tokio::spawn(finisher.run(rx, give_up_rx, cancel.clone(), result_tx));
     let port = swarm
@@ -456,7 +501,7 @@ pub async fn receive_from(
         Started {
             port,
             have: have_bytes,
-            total: info.payload_length(),
+            total,
         },
     ))
 }
@@ -474,6 +519,10 @@ struct Finisher {
     failed: Vec<(RelPath, String)>,
     /// Pieces counted off their files' `remaining`.
     counted: Bitfield,
+    /// The payload bytes of the pieces fetched.
+    total: u64,
+    /// Part files holding only the edges of files left out.
+    spill: Vec<RelPath>,
 }
 
 impl Finisher {
@@ -576,12 +625,18 @@ impl Finisher {
                     .push((t.dest.clone(), "the transfer stopped before it was complete".into()));
             }
         }
+        let complete = error.is_none() && self.failed.is_empty();
+        if complete {
+            for part in &self.spill {
+                let _ = self.backend.remove_file(part);
+            }
+        }
         let summary = Summary {
             files: self.files_done,
             bytes: self.bytes_done,
             downloaded: stats.downloaded,
             wasted: stats.wasted,
-            complete: error.is_none() && self.failed.is_empty(),
+            complete,
             failed: std::mem::take(&mut self.failed),
         };
         let _ = result.send(Some(match error {
@@ -594,7 +649,7 @@ impl Finisher {
         let s = self.torrent.stats();
         let _ = self.events.send(Event::Progress(Snapshot {
             verified: s.verified_bytes,
-            total: self.info.payload_length(),
+            total: self.total,
             downloaded: s.downloaded,
             uploaded: s.uploaded,
             rate: s.peers.iter().map(|p| p.rate_down).sum(),

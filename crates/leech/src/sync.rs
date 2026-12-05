@@ -21,6 +21,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::location::{self, Location};
+use crate::pick::{self, Chooser, Pick};
 use crate::plan::{self, PlanOptions};
 use crate::proto::{
     ApplyReply, BuildReply, Entry, Event, FilterSpec, HelloReply, ManifestReply, Net, Op, RecvFile, Request, RouteSpec,
@@ -36,6 +37,10 @@ pub struct Options {
     pub checksum: bool,
     pub dry_run: bool,
     pub exclude: Vec<String>,
+    /// `--pick`: only the matching files the user chooses are copied.
+    pub pick: Option<Arc<Pick>>,
+    /// Shows the pick's checklist; without one every match is taken.
+    pub chooser: Option<Chooser>,
     /// Connections to open to the peer.
     pub connections: usize,
     /// Pinned TLS on peer connections.
@@ -69,6 +74,8 @@ impl Default for Options {
             checksum: false,
             dry_run: false,
             exclude: Vec::new(),
+            pick: None,
+            chooser: None,
             connections: 4,
             tls: true,
             proxy: None,
@@ -610,7 +617,7 @@ impl Copy<'_> {
 
         let mut errors = Vec::new();
         let mut src_listing_failed = false;
-        let (src_entries, dst_entries) = match &roots.single {
+        let (mut src_entries, mut dst_entries) = match &roots.single {
             Some((_, name)) => (
                 vec![entry(name, &roots.src_stat)],
                 roots.dst_stat.iter().map(|d| entry(name, d)).collect(),
@@ -646,6 +653,10 @@ impl Copy<'_> {
                 (se, de)
             }
         };
+
+        if let Some(pick) = &self.opts.pick {
+            (src_entries, dst_entries) = self.narrow(pick, &roots, src_entries, dst_entries).await?;
+        }
 
         let mut plan = plan::plan(
             &src_entries,
@@ -734,6 +745,34 @@ impl Copy<'_> {
             outcome.failed.extend(shown_all(r.failed));
         }
         Ok(outcome)
+    }
+
+    /// Narrows both sides to the files picked. One file is offered by its
+    /// source name, and taken whole or not at all.
+    async fn narrow(
+        &self,
+        pick: &Pick,
+        roots: &Roots,
+        src: Vec<Entry>,
+        dst: Vec<Entry>,
+    ) -> anyhow::Result<(Vec<Entry>, Vec<Entry>)> {
+        let chooser = self.opts.chooser.as_ref();
+        if let Some((name, _)) = &roots.single {
+            let items = if pick.matches(name) {
+                vec![pick::Item {
+                    path: name.to_string(),
+                    size: roots.src_stat.size,
+                }]
+            } else {
+                Vec::new()
+            };
+            pick.choose(items, chooser).await?;
+            return Ok((src, dst));
+        }
+        let chosen = pick.choose(pick::candidates(pick, &src), chooser).await?;
+        Ok(pick::narrow(src, dst, &chosen, |p| {
+            pick.matches(p) && !pick.unticked(p.as_str())
+        }))
     }
 
     fn remote_ssh(&self) -> Option<Ssh> {

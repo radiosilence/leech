@@ -24,15 +24,20 @@ pub struct Filter {
 
 impl Filter {
     pub fn new(spec: &FilterSpec) -> anyhow::Result<Filter> {
+        Filter::patterns(&spec.exclude, "exclude")
+    }
+
+    /// A filter matching `patterns`; `what` names them in errors.
+    pub fn patterns(patterns: &[String], what: &str) -> anyhow::Result<Filter> {
         let mut names = GlobSetBuilder::new();
         let mut name_dirs = GlobSetBuilder::new();
         let mut paths = GlobSetBuilder::new();
         let mut path_dirs = GlobSetBuilder::new();
-        for raw in &spec.exclude {
+        for raw in patterns {
             let dir_only = raw.ends_with('/');
             let p = raw.trim_end_matches('/');
             if p.is_empty() {
-                anyhow::bail!("empty exclude pattern {raw:?}");
+                anyhow::bail!("empty {what} pattern {raw:?}");
             }
             let (pattern, by_path) = if let Some(anchored) = p.strip_prefix('/') {
                 (anchored.to_string(), true)
@@ -44,7 +49,7 @@ impl Filter {
             let glob = GlobBuilder::new(&pattern)
                 .literal_separator(true)
                 .build()
-                .map_err(|e| anyhow::anyhow!("bad exclude pattern {raw:?}: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("bad {what} pattern {raw:?}: {e}"))?;
             match (by_path, dir_only) {
                 (false, false) => names.add(glob),
                 (false, true) => name_dirs.add(glob),
@@ -69,6 +74,14 @@ impl Filter {
         if name.starts_with('.') && name.ends_with(PART_SUFFIX) && kind == Kind::File {
             return true;
         }
+        self.matches(path, kind)
+    }
+
+    /// Whether a pattern matches `path` of kind `kind` itself.
+    pub fn matches(&self, path: &RelPath, kind: Kind) -> bool {
+        let Some(name) = path.file_name() else {
+            return false;
+        };
         let dir = kind == Kind::Dir;
         self.names.is_match(name)
             || self.paths.is_match(path.as_str())

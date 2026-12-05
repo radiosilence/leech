@@ -1,0 +1,277 @@
+//! The `--pick` checklist on a terminal: every match listed with its size,
+//! all ticked, to untick what is not wanted before confirming.
+//!
+//! [`Checklist`] holds the state and draws its lines; [`run`] drives it on
+//! the terminal's alternate screen.
+
+use std::io::{self, Write};
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::style::Stylize;
+use crossterm::{cursor, execute, queue, terminal};
+
+use crate::pick::Item;
+use crate::units;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Toggle,
+    /// Ticks everything, or unticks everything when all are ticked.
+    All,
+    Confirm,
+    Cancel,
+}
+
+impl Key {
+    pub fn from_event(k: KeyEvent) -> Option<Key> {
+        if k.kind == KeyEventKind::Release {
+            return None;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        Some(match k.code {
+            KeyCode::Char('c' | 'd') if ctrl => Key::Cancel,
+            KeyCode::Up | KeyCode::Char('k') => Key::Up,
+            KeyCode::Down | KeyCode::Char('j') => Key::Down,
+            KeyCode::PageUp => Key::PageUp,
+            KeyCode::PageDown => Key::PageDown,
+            KeyCode::Home | KeyCode::Char('g') => Key::Home,
+            KeyCode::End | KeyCode::Char('G') => Key::End,
+            KeyCode::Char(' ') | KeyCode::Char('x') => Key::Toggle,
+            KeyCode::Char('a') => Key::All,
+            KeyCode::Enter => Key::Confirm,
+            KeyCode::Esc | KeyCode::Char('q') => Key::Cancel,
+            _ => return None,
+        })
+    }
+}
+
+/// How a checklist ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Done {
+    /// Confirmed, with each item's tick.
+    Confirmed(Vec<bool>),
+    Cancelled,
+}
+
+pub struct Checklist {
+    items: Vec<Item>,
+    ticked: Vec<bool>,
+    cursor: usize,
+    /// The first item shown.
+    top: usize,
+}
+
+impl Checklist {
+    pub fn new(items: Vec<Item>) -> Checklist {
+        let ticked = vec![true; items.len()];
+        Checklist {
+            items,
+            ticked,
+            cursor: 0,
+            top: 0,
+        }
+    }
+
+    /// Acts on `key`, with `rows` items shown at once.
+    pub fn press(&mut self, key: Key, rows: usize) -> Option<Done> {
+        let last = self.items.len().saturating_sub(1);
+        let page = rows.max(1);
+        match key {
+            Key::Up => self.cursor = self.cursor.saturating_sub(1),
+            Key::Down => self.cursor = (self.cursor + 1).min(last),
+            Key::PageUp => self.cursor = self.cursor.saturating_sub(page),
+            Key::PageDown => self.cursor = (self.cursor + page).min(last),
+            Key::Home => self.cursor = 0,
+            Key::End => self.cursor = last,
+            Key::Toggle => {
+                if let Some(t) = self.ticked.get_mut(self.cursor) {
+                    *t = !*t;
+                }
+            }
+            Key::All => {
+                let all = self.ticked.iter().all(|&t| t);
+                self.ticked.fill(!all);
+            }
+            Key::Confirm => return Some(Done::Confirmed(self.ticked.clone())),
+            Key::Cancel => return Some(Done::Cancelled),
+        }
+        self.scroll(rows);
+        None
+    }
+
+    /// Keeps the cursor among the `rows` items shown.
+    fn scroll(&mut self, rows: usize) {
+        let rows = rows.max(1);
+        if self.cursor < self.top {
+            self.top = self.cursor;
+        } else if self.cursor >= self.top + rows {
+            self.top = self.cursor + 1 - rows;
+        }
+    }
+
+    /// The ticked items' count and bytes.
+    pub fn picked(&self) -> (usize, u64) {
+        self.items
+            .iter()
+            .zip(&self.ticked)
+            .filter(|(_, t)| **t)
+            .fold((0, 0), |(n, b), (i, _)| (n + 1, b + i.size))
+    }
+
+    /// The item lines shown in `rows` rows, without colour: the cursor's
+    /// marker, the tick, the size and the path.
+    pub fn lines(&self, rows: usize) -> Vec<(bool, String)> {
+        self.items
+            .iter()
+            .zip(&self.ticked)
+            .enumerate()
+            .skip(self.top)
+            .take(rows)
+            .map(|(i, (item, t))| {
+                let here = i == self.cursor;
+                let line = format!(
+                    "{} [{}] {:>9}  {}",
+                    if here { '>' } else { ' ' },
+                    if *t { 'x' } else { ' ' },
+                    units::bytes(item.size),
+                    item.path
+                );
+                (here, line)
+            })
+            .collect()
+    }
+
+    fn draw(&mut self, out: &mut impl Write, width: usize, height: usize) -> io::Result<()> {
+        let rows = height.saturating_sub(3).max(1);
+        self.scroll(rows);
+        queue!(out, cursor::MoveTo(0, 0), terminal::Clear(terminal::ClearType::All))?;
+        let head = "pick files   space: tick   a: all   enter: copy   q: cancel";
+        write!(out, "{}\r\n", crate::ui::fit(head, width).bold())?;
+        for (here, line) in self.lines(rows) {
+            let line = crate::ui::fit(&line, width);
+            if here {
+                write!(out, "{}\r\n", line.reverse())?;
+            } else {
+                write!(out, "{line}\r\n")?;
+            }
+        }
+        let (n, bytes) = self.picked();
+        let foot = format!("{n} of {} picked, {}", self.items.len(), units::bytes(bytes));
+        queue!(out, cursor::MoveTo(0, (height.saturating_sub(1)) as u16))?;
+        write!(out, "{}", crate::ui::fit(&foot, width).dark_grey())?;
+        out.flush()
+    }
+}
+
+/// Puts the terminal back however the checklist ends.
+struct Screen;
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        let _ = execute!(io::stderr(), cursor::Show, terminal::LeaveAlternateScreen);
+    }
+}
+
+/// Shows `items` as a checklist on the terminal until it is confirmed,
+/// answering with the ticks, or cancelled, answering `None`.
+pub fn run(items: Vec<Item>) -> io::Result<Option<Vec<bool>>> {
+    let mut list = Checklist::new(items);
+    let mut err = io::stderr();
+    execute!(err, terminal::EnterAlternateScreen, cursor::Hide)?;
+    let _screen = Screen;
+    terminal::enable_raw_mode()?;
+    loop {
+        let (w, h) = terminal::size().unwrap_or((80, 24));
+        let (width, height) = ((w as usize).max(20), (h as usize).max(4));
+        list.draw(&mut err, width, height)?;
+        let Event::Key(k) = event::read()? else {
+            continue;
+        };
+        let Some(key) = Key::from_event(k) else {
+            continue;
+        };
+        match list.press(key, height.saturating_sub(3).max(1)) {
+            Some(Done::Confirmed(ticks)) => return Ok(Some(ticks)),
+            Some(Done::Cancelled) => return Ok(None),
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(n: usize) -> Checklist {
+        Checklist::new(
+            (0..n)
+                .map(|i| Item {
+                    path: format!("f{i}"),
+                    size: 1000,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn everything_starts_ticked() {
+        let mut l = list(3);
+        assert_eq!(l.picked(), (3, 3000));
+        assert_eq!(l.press(Key::Confirm, 10), Some(Done::Confirmed(vec![true; 3])));
+    }
+
+    #[test]
+    fn unticking_and_moving() {
+        let mut l = list(3);
+        l.press(Key::Down, 10);
+        l.press(Key::Toggle, 10);
+        l.press(Key::Up, 10);
+        l.press(Key::Up, 10);
+        assert_eq!(l.picked(), (2, 2000));
+        l.press(Key::End, 10);
+        l.press(Key::Down, 10);
+        l.press(Key::Toggle, 10);
+        assert_eq!(
+            l.press(Key::Confirm, 10),
+            Some(Done::Confirmed(vec![true, false, false]))
+        );
+    }
+
+    #[test]
+    fn all_flips_every_tick() {
+        let mut l = list(3);
+        l.press(Key::All, 10);
+        assert_eq!(l.picked(), (0, 0));
+        l.press(Key::Toggle, 10);
+        l.press(Key::All, 10);
+        assert_eq!(l.picked(), (3, 3000));
+    }
+
+    #[test]
+    fn cancelling() {
+        assert_eq!(list(2).press(Key::Cancel, 10), Some(Done::Cancelled));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(Key::from_event(ctrl_c), Some(Key::Cancel));
+        let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert_eq!(Key::from_event(c), None);
+    }
+
+    #[test]
+    fn the_window_follows_the_cursor() {
+        let mut l = list(10);
+        assert_eq!(l.lines(3).len(), 3);
+        l.press(Key::PageDown, 3);
+        l.press(Key::Down, 3);
+        let shown: Vec<String> = l.lines(3).into_iter().map(|(_, s)| s).collect();
+        assert!(shown[0].ends_with("f2") && shown[2].starts_with("> [x]") && shown[2].ends_with("f4"));
+        l.press(Key::Home, 3);
+        assert!(l.lines(3)[0].0);
+    }
+}

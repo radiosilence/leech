@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::filter::Filter;
+use crate::pick::{Chooser, Item, Pick};
 use crate::proto::{Event, FilterSpec, RecvFile, Snapshot};
 use crate::recv::{self, Swarm};
 use crate::send;
@@ -60,6 +61,8 @@ pub struct GetOptions {
     pub peers: Vec<String>,
     pub proxy: Option<String>,
     pub seed: bool,
+    /// Fetch only the matching files the user chooses.
+    pub pick: Option<Arc<Pick>>,
     pub swarm: Swarming,
 }
 
@@ -138,12 +141,14 @@ fn snapshot(torrent: &Torrent, files: u64) -> Snapshot {
     }
 }
 
-/// Serves a complete torrent until `stop`, returning the bytes sent.
+/// Serves the pieces `have` of a torrent until `stop`, returning the bytes
+/// sent.
 #[allow(clippy::too_many_arguments)]
 async fn seed(
     session: &Session,
     limit: Option<u64>,
     info: Arc<Info>,
+    have: Bitfield,
     storage: Arc<FileStorage>,
     dht: Option<&Dht>,
     files: u64,
@@ -151,8 +156,7 @@ async fn seed(
     stop: &CancellationToken,
 ) -> u64 {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let n = info.num_pieces();
-    let mut spec = TorrentSpec::new(info, storage, Bitfield::full(n));
+    let mut spec = TorrentSpec::new(info, storage, have);
     spec.events = Some(tx);
     spec.limit = limit.map(|r| Arc::new(leech_engine::RateLimit::new(r)));
     let torrent = session.add(spec);
@@ -259,6 +263,7 @@ pub async fn share(opts: &ShareOptions, report: &Reporter, stop: CancellationTok
         &session,
         opts.swarm.limit,
         info.clone(),
+        Bitfield::full(info.num_pieces()),
         prepared.storage,
         dht.as_ref(),
         count,
@@ -398,6 +403,35 @@ fn destinations(info: &Info) -> anyhow::Result<Vec<RecvFile>> {
     Ok(out)
 }
 
+/// `files` (one for each of the torrent's received files) narrowed to those
+/// picked, matched by their paths below the torrent's top directory.
+async fn picked(
+    info: &Info,
+    files: Vec<RecvFile>,
+    pick: &Pick,
+    chooser: Option<&Chooser>,
+) -> anyhow::Result<Vec<Option<RecvFile>>> {
+    let inner = |f: &RecvFile| -> RelPath {
+        match f.path.as_str().split_once('/') {
+            Some((_, below)) if info.multi_file => RelPath::new(below).unwrap_or_else(|_| f.path.clone()),
+            _ => f.path.clone(),
+        }
+    };
+    let items: Vec<Item> = recv::received_files(info)
+        .zip(&files)
+        .filter(|(_, rf)| pick.matches(&inner(rf)))
+        .map(|(f, rf)| Item {
+            path: inner(rf).to_string(),
+            size: info.files[f].length,
+        })
+        .collect();
+    let chosen = pick.choose(items, chooser).await?;
+    Ok(files
+        .into_iter()
+        .map(|rf| chosen.contains(inner(&rf).as_str()).then_some(rf))
+        .collect())
+}
+
 /// Keeps `tx` supplied with peers of `hash` from the DHT, asking again every
 /// so often, and remembers them in `found`.
 fn look_up(
@@ -428,7 +462,12 @@ fn look_up(
 
 /// Fetches a public torrent into `opts.dest`, then seeds it until `stop` if
 /// `opts.seed`.
-pub async fn get(opts: &GetOptions, report: &Reporter, stop: CancellationToken) -> anyhow::Result<Outcome> {
+pub async fn get(
+    opts: &GetOptions,
+    report: &Reporter,
+    chooser: Option<Chooser>,
+    stop: CancellationToken,
+) -> anyhow::Result<Outcome> {
     let start = Instant::now();
     let wanted = wanted(&opts.source, report)?;
     let mut peers = wanted.peers.clone();
@@ -497,20 +536,29 @@ pub async fn get(opts: &GetOptions, report: &Reporter, stop: CancellationToken) 
         }
     };
     let files = destinations(&info)?;
-    let count = files.len() as u64;
+    let files = match &opts.pick {
+        Some(pick) => picked(&info, files, pick, chooser.as_ref()).await?,
+        None => files.into_iter().map(Some).collect(),
+    };
+    let count = files.iter().flatten().count() as u64;
     let links = info.files.iter().filter(|f| f.attr.symlink && !f.attr.pad).count();
     if links > 0 {
         report(Report::Note {
             message: format!("leaving out the torrent's {links} symlinks"),
         });
     }
+    let bytes: u64 = recv::received_files(&info)
+        .zip(&files)
+        .filter(|(_, f)| f.is_some())
+        .map(|(f, _)| info.files[f].length)
+        .sum();
     report(Report::Note {
         message: format!(
             "{}: {} {}, {}",
             info.name,
             count,
             if count == 1 { "file" } else { "files" },
-            crate::units::bytes(info.payload_length())
+            crate::units::bytes(bytes)
         ),
     });
 
@@ -524,7 +572,7 @@ pub async fn get(opts: &GetOptions, report: &Reporter, stop: CancellationToken) 
             }
         })
     };
-    let dests: Vec<RelPath> = files.iter().map(|f| f.path.clone()).collect();
+    let dests: Vec<Option<RelPath>> = files.iter().map(|f| f.as_ref().map(|f| f.path.clone())).collect();
     let swarm = Swarm {
         session: session.clone(),
         peers,
@@ -559,13 +607,21 @@ pub async fn get(opts: &GetOptions, report: &Reporter, stop: CancellationToken) 
         let backend = Arc::new(Local::new(crate::worker::expand(&opts.dest)));
         let mut paths = vec![None; info.files.len()];
         for (f, dest) in recv::received_files(&info).zip(dests) {
-            paths[f] = Some(dest);
+            paths[f] = dest;
+        }
+        // Only pieces wholly in files fetched can be served.
+        let mut have = Bitfield::new(info.num_pieces());
+        for p in 0..info.num_pieces() {
+            if recv::files_of(&info, p).all(|f| paths[f].is_some()) {
+                have.set(p);
+            }
         }
         let storage = Arc::new(FileStorage::new(info.clone(), backend, paths, false));
         uploaded += seed(
             &session,
             opts.swarm.limit,
             info.clone(),
+            have,
             storage,
             dht.as_ref(),
             count,

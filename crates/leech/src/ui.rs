@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use crossterm::style::Stylize;
 use crossterm::{cursor, queue, terminal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::checklist;
+use crate::pick::{Answer, Chooser, Item};
 use crate::proto::{Event, Snapshot};
 use crate::sync::{Change, Phase, Report, Reporter};
 use crate::units;
@@ -38,8 +40,16 @@ impl Style {
     }
 }
 
+enum Msg {
+    Report(Report),
+    /// Show a checklist, holding the status lines back until it is done.
+    Ask(Vec<Item>, oneshot::Sender<Answer>),
+    Finish,
+}
+
 pub struct Ui {
-    tx: mpsc::UnboundedSender<Option<Report>>,
+    style: Style,
+    tx: mpsc::UnboundedSender<Msg>,
     task: tokio::task::JoinHandle<HashSet<String>>,
 }
 
@@ -47,6 +57,7 @@ impl Ui {
     pub fn start(style: Style, verbose: bool) -> Ui {
         let (tx, rx) = mpsc::unbounded_channel();
         Ui {
+            style,
             tx,
             task: tokio::spawn(View::new(style, verbose).run(rx)),
         }
@@ -55,13 +66,26 @@ impl Ui {
     pub fn reporter(&self) -> Reporter {
         let tx = self.tx.clone();
         Arc::new(move |r| {
-            let _ = tx.send(Some(r));
+            let _ = tx.send(Msg::Report(r));
         })
+    }
+
+    /// Shows `--pick`'s checklist, on a terminal only.
+    pub fn chooser(&self) -> Option<Chooser> {
+        if self.style != Style::Tty {
+            return None;
+        }
+        let tx = self.tx.clone();
+        Some(Chooser(Arc::new(move |items| {
+            let (reply, rx) = oneshot::channel();
+            let _ = tx.send(Msg::Ask(items, reply));
+            rx
+        })))
     }
 
     /// Clears the display, returning the paths whose failure it showed.
     pub async fn finish(self) -> HashSet<String> {
-        let _ = self.tx.send(None);
+        let _ = self.tx.send(Msg::Finish);
         self.task.await.unwrap_or_default()
     }
 }
@@ -86,7 +110,7 @@ struct View {
 }
 
 /// Cuts `s` to at most `width` columns.
-fn fit(s: &str, width: usize) -> &str {
+pub(crate) fn fit(s: &str, width: usize) -> &str {
     if s.width() <= width {
         return s;
     }
@@ -127,18 +151,22 @@ impl View {
         }
     }
 
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Option<Report>>) -> HashSet<String> {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) -> HashSet<String> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut dirty = false;
         loop {
             tokio::select! {
                 m = rx.recv() => match m {
-                    Some(Some(r)) => {
+                    Some(Msg::Report(r)) => {
                         self.take(r);
                         dirty = true;
                     }
-                    _ => break,
+                    Some(Msg::Ask(items, reply)) => {
+                        let _ = reply.send(self.ask(items).await);
+                        dirty = true;
+                    }
+                    Some(Msg::Finish) | None => break,
                 },
                 _ = tick.tick(), if dirty => {
                     self.draw();
@@ -149,6 +177,15 @@ impl View {
         self.phase = None;
         self.draw();
         self.shown_failed
+    }
+
+    /// Clears the status lines and shows the checklist in their place.
+    async fn ask(&mut self, items: Vec<Item>) -> Answer {
+        let phase = self.phase.take();
+        self.draw_tty();
+        self.phase = phase;
+        let r = tokio::task::spawn_blocking(move || checklist::run(items)).await;
+        Ok(r??)
     }
 
     fn log(&mut self, line: String) {
