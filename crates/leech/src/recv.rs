@@ -304,12 +304,12 @@ fn check(
         .collect();
     if !copies.is_empty() {
         let sink = Arc::new(FileStorage::new(info.clone(), backend.clone(), copy_to, true));
-        let sink: Box<dyn Storage> = match store {
-            Some(st) => Box::new(Edged {
+        let sink: Arc<dyn Storage> = match store {
+            Some(st) => Arc::new(Edged {
                 inner: sink,
                 store: st.clone(),
             }),
-            None => Box::new(sink),
+            None => sink,
         };
         let next = AtomicUsize::new(0);
         let failed = Mutex::new(None);
