@@ -18,6 +18,7 @@ pub mod storage;
 pub mod tls;
 mod torrent;
 pub mod transport;
+mod window;
 pub mod wire;
 
 pub use bitfield::Bitfield;

@@ -394,3 +394,189 @@ async fn dht_brings_a_downloader_to_the_seeder() {
     assert!(*l.storage.0.read().unwrap() == data);
     drop(testnet);
 }
+
+/// A link for [`delay_relay`] to stand in for: `delay` each way and, if
+/// given, at most `rate` bytes a second each way.
+#[derive(Clone, Copy)]
+struct Link {
+    delay: Duration,
+    rate: Option<f64>,
+}
+
+/// Relays connections to `target` over a [`Link`]. Each chunk read is
+/// timestamped and written on once its delay has passed, so the delay adds
+/// latency without capping the rate. With a rate, writes are paced to it and
+/// the relay holds at most a little over the link's bandwidth × delay, so a
+/// sender that outruns the link is held back by its socket, as on a real one.
+async fn delay_relay(target: SocketAddr, link: Link) -> SocketAddr {
+    async fn pipe(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, link: Link) {
+        let budget = link.rate.map_or(tokio::sync::Semaphore::MAX_PERMITS, |r| {
+            (r * link.delay.as_secs_f64()) as usize + (1 << 20)
+        });
+        let room = Arc::new(tokio::sync::Semaphore::new(budget));
+        let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let read = {
+            let room = room.clone();
+            async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = match from.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    room.acquire_many(n as u32).await.unwrap().forget();
+                    if tx
+                        .send((tokio::time::Instant::now() + link.delay, buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        };
+        let write = async move {
+            let mut free = tokio::time::Instant::now();
+            while let Some((at, chunk)) = rx.recv().await {
+                tokio::time::sleep_until(at).await;
+                if let Some(rate) = link.rate {
+                    // Timers fire late; a few milliseconds of credit lets the
+                    // link catch up rather than lose the time.
+                    free = free.max(tokio::time::Instant::now() - Duration::from_millis(5));
+                    tokio::time::sleep_until(free).await;
+                    free += Duration::from_secs_f64(chunk.len() as f64 / rate);
+                }
+                if to.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                room.add_permits(chunk.len());
+            }
+            let _ = to.shutdown().await;
+        };
+        tokio::join!(read, write);
+    }
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(target).await else {
+                    return;
+                };
+                let _ = (client.set_nodelay(true), server.set_nodelay(true));
+                let (cr, cw) = client.into_split();
+                let (sr, sw) = server.into_split();
+                tokio::join!(pipe(cr, sw, link), pipe(sr, cw, link));
+            });
+        }
+    });
+    addr
+}
+
+/// Bytes per second of one plain TCP stream of `len` bytes through a delay
+/// relay, sent in answer to a one-byte request: the most a fetch over the
+/// relay can do.
+async fn relay_ceiling(link: Link, len: usize) -> f64 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        s.read_exact(&mut [0u8]).await.unwrap();
+        let block = vec![7u8; 256 * 1024];
+        let mut sent = 0;
+        while sent < len {
+            let n = block.len().min(len - sent);
+            s.write_all(&block[..n]).await.unwrap();
+            sent += n;
+        }
+    });
+    let relay = delay_relay(target, link).await;
+    let mut c = TcpStream::connect(relay).await.unwrap();
+    let start = std::time::Instant::now();
+    c.write_all(&[1]).await.unwrap();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0;
+    while got < len {
+        let n = c.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        got += n;
+    }
+    len as f64 / start.elapsed().as_secs_f64()
+}
+
+/// Bytes per second of a private transfer of `len` bytes over one connection
+/// through a delay relay.
+async fn relayed_transfer(link: Link, len: usize) -> f64 {
+    let (info, data) = torrent(len, 1024 * 1024, true);
+    let seeder = listening(SessionConfig::default()).await;
+    seed(&seeder, &info, &data);
+    let relay = delay_relay(seeder.local_addr().unwrap(), link).await;
+    let receiver = Session::new(SessionConfig::default()).await.unwrap();
+    let l = leech(&receiver, &info, |s| {
+        private_receiver(s);
+        s.connections_per_peer = 1;
+    });
+    let start = std::time::Instant::now();
+    l.torrent.add_peers([PeerAddr::Ip(relay)]);
+    complete(&l.torrent, Duration::from_secs(120)).await;
+    let rate = len as f64 / start.elapsed().as_secs_f64();
+    assert!(*l.storage.0.read().unwrap() == data);
+    rate
+}
+
+/// One connection sizes its requests and reads to the link it is on: over
+/// a short link and one with eight times the round trip, it carries most of
+/// what a plain stream does.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_connection_fills_a_long_link() {
+    let len = 64 << 20;
+    for ms in [5, 40] {
+        let link = Link {
+            delay: Duration::from_millis(ms),
+            rate: Some(40e6),
+        };
+        let ceiling = relay_ceiling(link, len).await;
+        let got = relayed_transfer(link, len).await;
+        eprintln!(
+            "{ms} ms each way: relay {:.1} MB/s, leech {:.1} MB/s",
+            ceiling / 1e6,
+            got / 1e6
+        );
+        assert!(
+            got >= 0.75 * ceiling,
+            "{ms} ms each way: {:.1} MB/s against a ceiling of {:.1} MB/s",
+            got / 1e6,
+            ceiling / 1e6
+        );
+    }
+}
+
+/// Measures one connection against the relay's ceiling at the one-way delays
+/// in `LEECH_DELAYS_MS` (default 8), over a link of `LEECH_LINK_MBPS`
+/// megabytes a second (default unlimited), moving `LEECH_BYTES`. Run in
+/// release with
+/// `cargo test --release -p leech-engine --test transfer measure -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn measure_one_connection_through_delay() {
+    let env = |k: &str| std::env::var(k).ok();
+    let len: usize = env("LEECH_BYTES").and_then(|v| v.parse().ok()).unwrap_or(256 << 20);
+    let rate = env("LEECH_LINK_MBPS")
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|r| r * 1e6);
+    let delays = env("LEECH_DELAYS_MS").unwrap_or_else(|| "8".into());
+    for ms in delays.split(',').map(|d| d.trim().parse::<u64>().unwrap()) {
+        let link = Link {
+            delay: Duration::from_millis(ms),
+            rate,
+        };
+        let ceiling = relay_ceiling(link, len).await;
+        let leech = relayed_transfer(link, len).await;
+        println!(
+            "delay {ms} ms each way: relay {:.0} MB/s, leech {:.0} MB/s ({:.0}%)",
+            ceiling / 1e6,
+            leech / 1e6,
+            100.0 * leech / ceiling
+        );
+    }
+}
