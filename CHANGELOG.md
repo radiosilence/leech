@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.6
+
+### Added
+
+- **Transfers survive both ends losing or changing network.** On a host, a copy now runs in a session detached from SSH, which keeps the transfer going through a dropped connection and waits up to a day for the other end; this end reconnects in the background and picks the session up again, and data connections are reopened as the two ends can reach each other, each trying the direct path and then SSH. Nothing restarts unless the host session is gone, in which case the copy resumes from part files as before. A stalled transfer is waited out rather than abandoned. The control protocol is now `leech/3`, so hosts are sent the matching binary.
+
+### Fixed
+
+- **`--no-keep` leaves nothing behind however a run ends.** The binary sent for one run deletes itself as soon as it starts, rather than when the run ends cleanly.
+
 ## 0.0.5
 
 ### Added
