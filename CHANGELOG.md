@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Files in progress and connections in the progress view.** Below the totals, a copy, `share` or `get` lists the busiest files being received (bytes verified, rate) and the busiest data connections (address, route, TLS, rates, and whether each is receiving, sending, choked, waiting or queued), with a count of the rest, so the view stays a fixed height. `--json` progress events carry the same data as `active`, `files_active` and `peers`.
+- **Files in progress and connections in the progress view.** Below the totals, a copy, `share` or `get` lists the busiest files being received (bytes verified, rate) and the busiest data connections (address, route, TLS, rates, and whether each is receiving, sending, choked, waiting or queued), four of each at most, with a count of the rest. `--json` progress events carry the same data as `active`, `files_active` and `peers`.
 - **`--pick PATTERN` copies or fetches only the files matching it.** Patterns are read as `--exclude` reads them, for copies in either direction and for `get`, which fetches only the chosen files' pieces. On a terminal the matches are listed in a checklist to untick what is not wanted; elsewhere every match is taken. With `--delete`, nothing outside the pick is deleted.
 
 ### Fixed
