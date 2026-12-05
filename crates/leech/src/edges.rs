@@ -3,8 +3,9 @@
 //! A piece can be verified only whole, so a piece shared between a file
 //! received and one left out needs the left-out file's bytes too. Those go
 //! to one edge store per torrent, `.NAME.INFOHASH.leech-edges` beside its
-//! directory: each such piece has a slot there, one piece long, and the
-//! left-out files' spans of it are kept at their offsets in the slot. Left-
+//! directory, which holds the left-out files' spans of such pieces one after
+//! another and nothing else. It starts with a digest of that layout, so a
+//! store left by an interrupted fetch is reused only by the same pick. Left-
 //! out files get no part files or directories of their own. The store is
 //! removed when a picked fetch completes.
 //!
@@ -12,7 +13,7 @@
 //! the SHA-256 of each received file's bytes in it, so that a later run
 //! finds the files received complete without the left-out bytes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -166,37 +167,67 @@ pub fn remove_store(backend: &Local, info: &Info) {
 pub struct EdgeStore {
     info: Arc<Info>,
     file: Box<dyn WriteAt>,
-    /// Each shared piece's slot.
-    slots: HashMap<u32, u64>,
+    /// The left-out files' spans of shared pieces, in torrent order: where
+    /// each starts in the torrent, its length, and where it is in the store.
+    spans: Vec<(u64, u64, u64)>,
+    /// The pieces shared between files received and files left out.
+    shared: HashSet<u32>,
     /// Which files are left out.
     left_out: Vec<bool>,
-    /// Whether the store was there before: an interrupted fetch's.
+    /// Whether the store held these spans before: an interrupted fetch's,
+    /// of the same pick.
     pub existed: bool,
 }
 
+/// The store starts with a digest of its layout, so that one left by a
+/// fetch of another pick is not read as this one's.
+const HEADER: u64 = 32;
+
 impl EdgeStore {
     /// Opens the store for receiving the files `received` of `info`, or
-    /// `None` when no piece is shared with a file left out.
+    /// `None` when no piece is shared with a file left out. Only the left-out
+    /// bytes of shared pieces take room in it.
     pub fn open(backend: &Local, info: &Arc<Info>, received: &[bool]) -> io::Result<Option<EdgeStore>> {
         let left_out: Vec<bool> = (0..info.files.len())
             .map(|f| !received[f] && !info.files[f].attr.pad && !info.files[f].attr.symlink)
             .collect();
-        let shared: Vec<u32> = (0..info.num_pieces())
-            .filter(|&p| {
-                let files: Vec<usize> = crate::recv::files_of(info, p).collect();
-                files.iter().any(|&f| received[f]) && files.iter().any(|&f| left_out[f])
-            })
-            .collect();
+        let mut shared = HashSet::new();
+        let mut spans = Vec::new();
+        let mut size = 0;
+        for p in 0..info.num_pieces() {
+            let files: Vec<usize> = crate::recv::files_of(info, p).collect();
+            if !(files.iter().any(|&f| received[f]) && files.iter().any(|&f| left_out[f])) {
+                continue;
+            }
+            shared.insert(p);
+            let r = info.piece_range(p);
+            for s in info.spans(r.start, r.end - r.start).filter(|s| left_out[s.file]) {
+                spans.push((r.start + s.buf_offset, s.len, HEADER + size));
+                size += s.len;
+            }
+        }
         let Some(path) = beside(info, STORE).filter(|_| !shared.is_empty()) else {
             return Ok(None);
         };
-        let existed = backend.stat(&path).ok().flatten().is_some();
+        let mut layout = sha2::Sha256::new();
+        for (start, len, _) in &spans {
+            layout.update(start.to_le_bytes());
+            layout.update(len.to_le_bytes());
+        }
+        let layout = layout.finalize();
         let file = backend.open_write(&path)?;
-        file.set_len(shared.len() as u64 * info.piece_length)?;
+        let mut head = [0u8; HEADER as usize];
+        let existed = file.read_exact_at(&mut head, 0).is_ok() && head[..] == layout[..];
+        if !existed {
+            file.set_len(0)?;
+            file.write_all_at(&layout, 0)?;
+        }
+        file.set_len(HEADER + size)?;
         Ok(Some(EdgeStore {
             info: info.clone(),
             file,
-            slots: shared.into_iter().zip(0..).collect(),
+            spans,
+            shared,
             left_out,
             existed,
         }))
@@ -207,15 +238,17 @@ impl EdgeStore {
     }
 
     pub fn shares(&self, p: u32) -> bool {
-        self.slots.contains_key(&p)
+        self.shared.contains(&p)
     }
 
-    /// Where torrent offset `at` is in the store.
+    /// Where torrent offset `at`, in a left-out file's span of a shared
+    /// piece, is in the store.
     fn locate(&self, at: u64) -> io::Result<u64> {
-        let pl = self.info.piece_length;
-        let p = (at / pl) as u32;
-        let slot = self.slots.get(&p).ok_or(io::ErrorKind::NotFound)?;
-        Ok(slot * pl + at % pl)
+        let i = self.spans.partition_point(|&(start, _, _)| start <= at);
+        match i.checked_sub(1).map(|i| self.spans[i]) {
+            Some((start, len, to)) if at < start + len => Ok(to + at - start),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        }
     }
 
     /// Runs `each(torrent offset, range in buf, store offset or None)` over
@@ -265,5 +298,78 @@ impl<S: std::ops::Deref<Target = T> + Send + Sync + 'static, T: Storage + ?Sized
             Some(o) => self.store.file.write_all_at(&data[range], o),
             None => self.inner.write(at, &data[range]),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leech_torrent::create::{Options, Progress, Source, SourceFile, build};
+
+    struct Zeros;
+
+    impl Source for Zeros {
+        fn read_at(&self, _: usize, _: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.fill(0);
+            Ok(())
+        }
+    }
+
+    /// Three files of 20000, 30000 and 20000 bytes in 16 KiB pieces.
+    fn torrent() -> Arc<Info> {
+        let files: Vec<SourceFile> = [("a", 20_000), ("b", 30_000), ("c", 20_000)]
+            .into_iter()
+            .map(|(name, length)| SourceFile {
+                path: vec![name.into()],
+                length,
+                executable: false,
+                mtime: None,
+                identity: None,
+            })
+            .collect();
+        let mut opts = Options::new("t");
+        opts.piece_length = Some(16_384);
+        Arc::new(build(&files, &opts, &Zeros, None, &Progress::default()).unwrap().info)
+    }
+
+    #[test]
+    fn the_store_holds_only_the_left_out_bytes_of_shared_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Local::new(dir.path());
+        let info = torrent();
+        // b spans 20000..50000: piece 1 holds 3616 bytes of a, piece 3
+        // 15536 bytes of c; piece 2 is b's alone.
+        let store = EdgeStore::open(&backend, &info, &[false, true, false])
+            .unwrap()
+            .unwrap();
+        assert!(store.shares(1) && !store.shares(2) && store.shares(3));
+        let path = beside(&info, STORE).unwrap();
+        let len = backend.stat(&path).unwrap().unwrap().size;
+        assert_eq!(len, HEADER + 3_616 + 15_536);
+        assert!(!store.existed);
+
+        let edged = Edged {
+            inner: Arc::new(leech_engine::MemStorage::new(vec![0; 70_000])),
+            store: Arc::new(store),
+        };
+        let data: Vec<u8> = (0..16_384u32).map(|i| i as u8).collect();
+        edged.write(16_384, &data).unwrap();
+        let mut back = vec![0; 16_384];
+        edged.read(16_384, &mut back).unwrap();
+        assert_eq!(back, data);
+        drop(edged);
+
+        // The same pick finds its bytes again; another pick starts afresh.
+        let again = EdgeStore::open(&backend, &info, &[false, true, false])
+            .unwrap()
+            .unwrap();
+        assert!(again.existed);
+        let mut a = vec![0; 3_616];
+        again.file.read_exact_at(&mut a, again.locate(16_384).unwrap()).unwrap();
+        assert_eq!(a, data[..3_616]);
+        let other = EdgeStore::open(&backend, &info, &[true, false, false])
+            .unwrap()
+            .unwrap();
+        assert!(!other.existed);
     }
 }

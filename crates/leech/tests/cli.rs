@@ -807,8 +807,9 @@ fn shares_and_gets_a_public_torrent() {
         .arg(&again));
     same(&src, &again.join("src"));
 
-    // Only the picked files' pieces are fetched; the part files holding the
-    // edges of the files left out are removed.
+    // Only the picked files' pieces are fetched. The left-out files' bytes
+    // of the pieces they share with picked files are kept in the edge store,
+    // which is removed when the fetch completes.
     let picked = t.path().join("picked");
     let hash = magnet["magnet:?xt=urn:btih:".len()..].split('&').next().unwrap();
     // A part file of a file left out, there before the pick, is left as it

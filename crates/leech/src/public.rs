@@ -548,7 +548,7 @@ pub async fn get(
     let files = destinations(&info)?;
     let files = match &opts.pick {
         Some(pick) => tokio::select! {
-            r = picked(&info, files, pick, chooser.as_ref()) => r?,
+            r = picked(&info, files, pick, chooser.as_ref()) => r.inspect_err(|_| session.shutdown())?,
             _ = stop.cancelled() => {
                 session.shutdown();
                 return Err(Interrupted.into());

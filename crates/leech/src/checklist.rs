@@ -188,14 +188,18 @@ impl Drop for Screen {
 }
 
 /// Shows `items` as a checklist on the terminal until it is confirmed,
-/// answering with the ticks, or cancelled, answering `None`. Setting `stop`
+/// answering with the ticks, or cancelled, answering `None`. If the
+/// terminal cannot show it, every item is taken. Setting `stop`
 /// cancels it too, as when leech is told to stop.
 pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>> {
     let mut list = Checklist::new(items);
     let mut err = io::stderr();
-    execute!(err, terminal::EnterAlternateScreen, cursor::Hide)?;
     let _screen = Screen;
-    terminal::enable_raw_mode()?;
+    // A terminal that refuses the checklist takes every match, as leech
+    // does where there is no terminal.
+    if execute!(err, terminal::EnterAlternateScreen, cursor::Hide).is_err() || terminal::enable_raw_mode().is_err() {
+        return Ok(Some(vec![true; list.items.len()]));
+    }
     loop {
         // A terminal that reports no size is taken as the usual one.
         let (w, h) = match terminal::size() {
