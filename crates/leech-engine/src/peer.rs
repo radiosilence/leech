@@ -24,33 +24,27 @@ use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
 use crate::picker::{BlockOutcome, ConnId};
 use crate::torrent::{Cmd, Event, PeerCounters, State, TorrentShared};
 use crate::transport::{Link, PeerAddr, PeerStream};
-use crate::window::{Latency, Window};
+use crate::window::Window;
 use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
 
 /// Requests we queue for one peer, and advertise as `reqq`.
 const MAX_QUEUED: usize = 2048;
-/// Bytes of a peer's requests being read or waiting for the socket: at least
-/// this, more as the connection's rate and read latency need (see
-/// [`Window`]), and never more than the cap, which bounds the memory one
-/// connection holds.
-const UPLOAD_FLOOR: u64 = 16 * BLOCK as u64;
-const UPLOAD_CAP: u64 = 8 << 20;
+/// Disk reads in flight for one peer's requests.
+const UPLOADS_IN_FLIGHT: usize = 16;
 /// Piece messages waiting for the socket. Small, so a cancel or a choke
 /// still reaches most requests before their data is sent.
 const DATA_QUEUE: usize = 4;
 /// Largest block we serve. Peers ask for 16 KiB; some ask for more.
 const MAX_BLOCK: u32 = 128 * 1024;
-/// Requests kept outstanding beyond what the connection's rate and round
-/// trip call for (see [`Window`]), and all there are before either is
-/// measured.
-const MIN_QUEUE: usize = 16;
-/// The request queue never falls below this many seconds of the smoothed
-/// rate, nor below `INITIAL_QUEUE`: the fixed sizing of earlier versions,
-/// which fills paths of tens of milliseconds once the rate is known. The
-/// measured window raises the queue above it at the start of a connection,
-/// before a rate has been timed, and on round trips too long for it.
+/// Seconds of the smoothed rate to keep requested, and the fewest requests
+/// kept before a rate is known. Once the rate is known this fills paths of
+/// tens of milliseconds; the measured window (see [`Window`]) raises the
+/// queue above it at the start of a connection, where the rate is not yet
+/// known, and on round trips too long for it.
 const QUEUE_SECONDS: f64 = 3.0;
 const INITIAL_QUEUE: usize = 64;
+/// Requests the measured window keeps beyond its rate × round trip.
+const MIN_QUEUE: usize = 16;
 /// Requests another connection has held this long are asked for here too.
 const STALE_AFTER: Duration = Duration::from_secs(15);
 /// Keepalive interval. Short, so NAT and proxy state on the path survives.
@@ -62,14 +56,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// before asking it for more, rather than asking again at once.
 const REJECT_PAUSE: Duration = Duration::from_secs(1);
 
-type Upload = Pin<Box<dyn Future<Output = io::Result<Served>> + Send>>;
-
-/// An upload finished: its block's length and, if the block was read and
-/// handed to the writer, how long the read took.
-struct Served {
-    len: u64,
-    read: Option<Duration>,
-}
+type Upload = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")
@@ -97,17 +84,9 @@ struct Conn {
     am_interested: bool,
     peer_choking: bool,
     got_bitfield: bool,
-    /// Requests sent and not yet answered: when each was sent, and whether
-    /// it was sent with little ahead of it while `recv` was probing.
-    outstanding: HashMap<BlockRef, (Instant, bool)>,
+    outstanding: HashMap<BlockRef, Instant>,
     uploads_queued: VecDeque<BlockRef>,
     uploads: FuturesUnordered<Upload>,
-    /// Bytes of the uploads in `uploads`.
-    uploads_bytes: u64,
-    /// Sizes the requests kept outstanding.
-    recv: Window,
-    /// Sizes the uploads in flight.
-    send: Window,
     peer_ext: ExtHandshake,
     last_progress: Instant,
     /// Under a rate limit, when the connection may next be read.
@@ -117,6 +96,8 @@ struct Conn {
     paused_until: Option<Instant>,
     rate_down: f64,
     rate_up: f64,
+    /// Sizes the request queue from the connection's rate and round trip.
+    window: Window,
     tick_down: u64,
     up_total: u64,
     scratch: Vec<BlockRef>,
@@ -157,9 +138,6 @@ pub(crate) async fn run(
         outstanding: HashMap::new(),
         uploads_queued: VecDeque::new(),
         uploads: FuturesUnordered::new(),
-        uploads_bytes: 0,
-        recv: Window::new(Latency::Shortest, now),
-        send: Window::new(Latency::Typical, now),
         peer_ext: ExtHandshake::default(),
         last_progress: now,
         read_after: None,
@@ -168,6 +146,7 @@ pub(crate) async fn run(
         paused_until: None,
         rate_down: 0.0,
         rate_up: 0.0,
+        window: Window::new(),
         tick_down: 0,
         up_total: 0,
         scratch: Vec::new(),
@@ -195,7 +174,7 @@ pub(crate) async fn run(
                     None => return Ok(()),
                 },
                 Some(cmd) = cmd_rx.recv() => c.on_cmd(cmd)?,
-                Some(done) = c.uploads.next(), if !c.uploads.is_empty() => c.on_served(done?),
+                Some(done) = c.uploads.next(), if !c.uploads.is_empty() => done?,
                 _ = tick.tick() => c.on_tick()?,
             }
             c.start_uploads();
@@ -445,22 +424,11 @@ impl Conn {
         Ok(())
     }
 
-    fn on_served(&mut self, s: Served) {
-        self.uploads_bytes -= s.len;
-        if let Some(read) = s.read {
-            let now = Instant::now();
-            self.send.latency(now, read, false);
-            self.send.delivered(now, s.len);
-        }
-    }
-
     fn start_uploads(&mut self) {
-        let target = self.send.target(Instant::now(), UPLOAD_FLOOR, UPLOAD_CAP);
-        while self.uploads_bytes < target {
+        while self.uploads.len() < UPLOADS_IN_FLIGHT {
             let Some(b) = self.uploads_queued.pop_front() else {
                 return;
             };
-            self.uploads_bytes += b.len as u64;
             let t = self.t.clone();
             let ctrl = self.ctrl.clone();
             let data = self.data.clone();
@@ -468,9 +436,6 @@ impl Conn {
             let counters = self.counters.clone();
             let fast = self.fast;
             self.uploads.push(Box::pin(async move {
-                let len = b.len as u64;
-                let skipped = Served { len, read: None };
-                let started = Instant::now();
                 let read = {
                     let _permit = t.disk.clone().acquire_owned().await.map_err(|_| closed())?;
                     let storage = t.storage.clone();
@@ -482,7 +447,6 @@ impl Conn {
                     .await
                     .map_err(io::Error::other)?
                 };
-                let read_time = started.elapsed();
                 let block = match read {
                     Ok(block) => block,
                     Err(e) => {
@@ -494,18 +458,19 @@ impl Conn {
                         if fast {
                             let _ = ctrl.send(Message::Reject(b));
                         }
-                        return Ok(skipped);
+                        return Ok(());
                     }
                 };
                 if choking.load(Ordering::Relaxed) {
-                    return Ok(skipped);
+                    return Ok(());
                 }
+                let len = block.len() as u64;
                 if let Some(l) = &t.limit {
                     l.take(len).await;
                     // The wait can be long enough for the peer to have been
                     // choked meanwhile.
                     if choking.load(Ordering::Relaxed) {
-                        return Ok(skipped);
+                        return Ok(());
                     }
                 }
                 data.send(Message::Piece {
@@ -517,10 +482,7 @@ impl Conn {
                 .map_err(|_| closed())?;
                 counters.uploaded.fetch_add(len, Ordering::Relaxed);
                 t.uploaded.fetch_add(len, Ordering::Relaxed);
-                Ok(Served {
-                    len,
-                    read: Some(read_time),
-                })
+                Ok(())
             }));
         }
     }
@@ -542,8 +504,8 @@ impl Conn {
             }
         }
         let now = Instant::now();
-        if let Some((asked, clean)) = self.outstanding.remove(&b) {
-            self.recv.latency(now, now.duration_since(asked), clean);
+        if let Some(asked) = self.outstanding.remove(&b) {
+            self.window.latency(now.duration_since(asked));
         }
         self.counters
             .outstanding
@@ -555,7 +517,7 @@ impl Conn {
         let outcome = self.t.state.lock().unwrap().picker.on_block(self.id, b);
         match outcome {
             BlockOutcome::Accepted { cancel } => {
-                self.recv.delivered(now, len);
+                self.window.delivered(now, len);
                 self.t.downloaded.fetch_add(len, Ordering::Relaxed);
                 if let Some(other) = cancel
                     && let Some(p) = self.t.state.lock().unwrap().peers.get(&other)
@@ -649,17 +611,6 @@ impl Conn {
         self.up_total = up_total;
         self.counters.rate_down.store(self.rate_down as u64, Ordering::Relaxed);
         self.counters.rate_up.store(self.rate_up as u64, Ordering::Relaxed);
-        tracing::trace!(
-            conn = ?self.id,
-            outstanding = self.outstanding.len(),
-            queue_target = self.queue_target(now),
-            recv_rate = self.recv.rate(now) as u64,
-            probing = self.recv.probing(now),
-            uploads_bytes = self.uploads_bytes,
-            uploads_queued = self.uploads_queued.len(),
-            send_rate = self.send.rate(now) as u64,
-            "pipeline"
-        );
 
         if self.outstanding.is_empty() {
             self.last_progress = now;
@@ -685,15 +636,18 @@ impl Conn {
         Ok(())
     }
 
-    /// Requests to keep outstanding: the connection's measured rate × round
-    /// trip with headroom, or the fixed sizing if that is more, within what
+    /// Requests to keep outstanding: seconds of the smoothed rate, or the
+    /// measured rate × round trip with headroom if that is more, within what
     /// the peer said it queues.
     fn queue_target(&self, now: Instant) -> usize {
         let peer_max = self.peer_ext.reqq.map_or(250, |r| r as usize).clamp(1, MAX_QUEUED);
         let block = BLOCK as u64;
-        let measured = self.recv.target(now, MIN_QUEUE as u64 * block, peer_max as u64 * block) / block;
         let fixed = ((self.rate_down * QUEUE_SECONDS / BLOCK as f64) as usize).max(INITIAL_QUEUE);
-        (measured as usize).max(fixed).clamp(1, peer_max)
+        let measured = self
+            .window
+            .target(now, MIN_QUEUE as u64 * block, peer_max as u64 * block)
+            / block;
+        fixed.max(measured as usize).min(peer_max)
     }
 
     fn fill_requests(&mut self) -> io::Result<()> {
@@ -705,10 +659,8 @@ impl Conn {
             return Ok(());
         }
         self.paused_until = None;
-        let target = self.queue_target(now);
-        let want = target.saturating_sub(self.outstanding.len());
-        // Top up in batches rather than one request per block received.
-        if want < (target / 8).clamp(1, 32) && !self.outstanding.is_empty() {
+        let want = self.queue_target(now).saturating_sub(self.outstanding.len());
+        if want < 8 && !self.outstanding.is_empty() {
             return Ok(());
         }
         let mut picked = std::mem::take(&mut self.scratch);
@@ -722,14 +674,11 @@ impl Conn {
             };
             picker.pick(self.id, &p.bits, want, now, STALE_AFTER, &mut picked);
         }
-        // A request sent while probing with little ahead of it measures the
-        // path. While the fixed sizing holds the queue above that, the probe
-        // does not complete, and need not: the measured window is then the
-        // smaller of the two.
-        let probing = self.recv.probing(now);
+        if !picked.is_empty() {
+            self.window.requested(now);
+        }
         for &b in &picked {
-            let clean = probing && self.outstanding.len() < MIN_QUEUE;
-            self.outstanding.insert(b, (now, clean));
+            self.outstanding.insert(b, now);
             self.send(Message::Request(b))?;
         }
         self.counters

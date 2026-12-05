@@ -166,7 +166,7 @@ leech ls box:backup      # list a directory, here or on a host
 
 leech fills this link with a single connection. An earlier run on the same path took 18.6 s; it could not be reproduced and was most likely the link at the time, which is why a measurement here is always set against plain TCP on the same path in the same session.
 
-Each connection sizes what it keeps in flight from what it measures. The receiver keeps at least three seconds of its smoothed rate in requests, as earlier versions did, and more when four times its delivery rate × its shortest round trip calls for it. That happens in a connection's first round trips, before a rate has been timed, and on long round trips. The shortest round trip is measured again every few seconds, so a path that becomes slower is followed. The sender reads ahead for its peer in the same way, by its typical read latency.
+A connection keeps at least three seconds of its smoothed rate in requests (at least 64), as earlier versions did. That rate takes a second to time, so from its first round trip a connection also measures its delivery rate and shortest round trip, and keeps four times their product in requests when that is more. The queue therefore grows each round trip from the start of a connection rather than waiting for the first rate estimate, and covers round trips too long for three seconds of rate.
 
 ## How it works
 
