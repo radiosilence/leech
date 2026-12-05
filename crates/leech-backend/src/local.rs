@@ -266,13 +266,13 @@ impl Backend for Local {
     }
 
     fn set_mtime(&self, path: &RelPath, mtime: Timestamp) -> io::Result<()> {
-        let p = self.path(path);
-        let t = filetime::FileTime::from_unix_time(mtime.secs, mtime.nanos);
-        if fs::symlink_metadata(&p)?.file_type().is_symlink() {
-            filetime::set_symlink_file_times(&p, t, t)
+        let since = std::time::Duration::new(mtime.secs.unsigned_abs(), 0);
+        let t = if mtime.secs >= 0 {
+            std::time::UNIX_EPOCH + since
         } else {
-            filetime::set_file_mtime(&p, t)
-        }
+            std::time::UNIX_EPOCH - since
+        } + std::time::Duration::from_nanos(mtime.nanos.into());
+        fs::set_times_nofollow(self.path(path), fs::FileTimes::new().set_modified(t))
     }
 
     fn set_mode(&self, path: &RelPath, mode: u32) -> io::Result<()> {

@@ -44,11 +44,11 @@ impl HashCache {
         if let Ok(bytes) = fs::read(&path)
             && let Some(body) = bytes.strip_prefix(MAGIC)
         {
-            let mut records: Vec<&[u8]> = body.chunks_exact(RECORD).collect();
+            let mut records: Vec<&[u8; RECORD]> = body.as_chunks::<RECORD>().0.iter().collect();
             if bytes.len() as u64 > MAX_BYTES {
                 records.drain(..records.len() / 2);
                 let mut out = MAGIC.to_vec();
-                records.iter().for_each(|r| out.extend_from_slice(r));
+                records.iter().for_each(|r| out.extend_from_slice(*r));
                 let tmp = path.with_extension("tmp");
                 if fs::write(&tmp, &out).is_ok() {
                     let _ = fs::rename(&tmp, &path);

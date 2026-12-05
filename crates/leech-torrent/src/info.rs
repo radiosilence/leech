@@ -231,10 +231,7 @@ impl Info {
         if piece_bytes.len() % 20 != 0 {
             return Err(invalid("pieces is not a multiple of 20 bytes"));
         }
-        let pieces: Arc<[[u8; 20]]> = piece_bytes
-            .chunks_exact(20)
-            .map(|c| c.try_into().expect("chunks_exact(20)"))
-            .collect();
+        let pieces: Arc<[[u8; 20]]> = piece_bytes.as_chunks::<20>().0.into();
 
         let private = get("private").and_then(Value::as_int) == Some(1);
 
