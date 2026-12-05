@@ -62,6 +62,21 @@ fn seed(session: &Session, info: &Arc<Info>, data: &[u8]) -> Torrent {
     ))
 }
 
+/// Memory storage that takes a while to read, so a transfer lasts long
+/// enough for every connection to it to open.
+struct Slow(MemStorage);
+
+impl leech_engine::Storage for Slow {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        std::thread::sleep(Duration::from_millis(10));
+        self.0.read(offset, buf)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write(offset, data)
+    }
+}
+
 struct Leech {
     torrent: Torrent,
     storage: Arc<MemStorage>,
@@ -106,7 +121,11 @@ fn addr_of(s: &Session) -> PeerAddr {
 async fn private_transfer_uses_several_connections() {
     let (info, data) = torrent(5 * 1024 * 1024 + 123, 64 * 1024, true);
     let seeder = listening(SessionConfig::default()).await;
-    seed(&seeder, &info, &data);
+    seeder.add(TorrentSpec::new(
+        info.clone(),
+        Arc::new(Slow(MemStorage::new(data.clone()))),
+        Bitfield::full(info.num_pieces()),
+    ));
 
     let receiver = Session::new(SessionConfig::default()).await.unwrap();
     let mut l = leech(&receiver, &info, private_receiver);
