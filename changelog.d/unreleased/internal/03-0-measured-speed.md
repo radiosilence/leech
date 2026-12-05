@@ -1,0 +1,1 @@
+- **The README records a measured transfer speed.** One gigabyte between two hosts over Tailscale, set against plain TCP on the same path, so that throughput regressions and improvements have a baseline.

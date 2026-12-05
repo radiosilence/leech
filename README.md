@@ -151,6 +151,17 @@ A torrent holds files and their modification times and executable bits. It canno
 leech ls box:backup      # list a directory, here or on a host
 ```
 
+## Measured speed
+
+One measurement, to show where leech stands against the link rather than to rank it: 1 GB of random data between two Linux hosts joined by Tailscale on a direct path (16 ms round trip), leech 0.0.7.
+
+| Transfer | Time | Throughput |
+| --- | --- | --- |
+| Plain TCP, one stream (`nc`) | 9.7 s | 103 MB/s |
+| `leech share` and `leech get --peer`, one connection, no TLS | 18.6 s | 54 MB/s (peaks of 75 MB/s) |
+
+A single connection reaches about half of what the link carries, and its rate swings between 23 and 75 MB/s. That points at how many requests a connection keeps in flight rather than at the link or the CPU. Copies between machines open four connections by default (`--connections`), which spreads the same limit; they were not measured here, because the two hosts had no SSH access to each other (#16 follows this up).
+
 ## How it works
 
 1. Both sides are opened: a worker in this process for a local path, `ssh host sh` running a one-line script that starts a host session (`leech serve --stdio --session ID`) for a remote one, detached from SSH, and relays to it. The two then exchange JSON lines.
