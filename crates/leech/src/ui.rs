@@ -395,6 +395,11 @@ impl View {
             let _ = out.flush();
         }
         let lines = self.status();
+        // A status line wider than the terminal (resized mid-draw, or a
+        // character the terminal draws wider than expected) is clipped
+        // rather than wrapped, so the next redraw moves up exactly as many
+        // rows as were drawn.
+        let _ = queue!(err, terminal::DisableLineWrap);
         for (label, bar, rest) in &lines {
             let mut used = 12;
             let _ = write!(err, "{:>10}  ", label.cyan());
@@ -416,6 +421,7 @@ impl View {
             }
             let _ = writeln!(err, "{}", fit(rest, width.saturating_sub(used)));
         }
+        let _ = queue!(err, terminal::EnableLineWrap);
         self.drawn = lines.len();
         let _ = err.flush();
     }

@@ -1,0 +1,1 @@
+- **Progress lines no longer pile up when wider than the terminal.** Status lines are clipped at the terminal's edge instead of wrapping, so each redraw replaces the last; before, a line that wrapped left a broken copy of itself behind.
