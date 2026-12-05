@@ -706,7 +706,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leech"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "leech-backend"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "serde",
  "sha2",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "leech-engine"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "bytes",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "leech-torrent"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "sha1",
  "sha2",
