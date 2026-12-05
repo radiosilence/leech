@@ -1,0 +1,4 @@
+[tools]
+rust = { version = "latest", components = "rustfmt,clippy" }
+just = "latest"
+lefthook = "latest"

@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/radiosilence/leech"
+rust-version = "1.88"
+
+[workspace.dependencies]
+leech-backend = { path = "crates/leech-backend" }
+leech-engine = { path = "crates/leech-engine" }
+leech-torrent = { path = "crates/leech-torrent" }
+
+anyhow = "1.0.105"
+base64 = "0.23"
+bytes = "1.12"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink", "async-await-macro"] }
+rand = "0.9"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11"
+sha2 = "0.11"
+tempfile = "3.27"
+thiserror = "2.0.21"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+tracing = "0.1.44"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 16
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Tests move real data through SHA-1 and the peer loop; unoptimised
+# dependencies make them crawl.
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
