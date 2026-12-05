@@ -114,7 +114,7 @@ pub fn candidates(pick: &Pick, src: &[Entry]) -> Vec<Item> {
     src.iter()
         .filter(|e| e.kind != Kind::Dir && pick.matches(&e.path))
         .map(|e| Item {
-            path: e.path.to_string(),
+            path: e.path.as_str().to_string(),
             size: e.size,
         })
         .collect()
@@ -134,7 +134,7 @@ pub fn narrow(
         let mut at = RelPath::new(p).ok();
         while let Some(path) = at {
             at = path.parent();
-            if !keep.insert(path.to_string()) {
+            if !keep.insert(path.as_str().to_string()) {
                 break;
             }
         }

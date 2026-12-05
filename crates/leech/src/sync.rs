@@ -760,7 +760,7 @@ impl Copy<'_> {
         if let Some((name, _)) = &roots.single {
             let items = if pick.matches(name) {
                 vec![pick::Item {
-                    path: name.to_string(),
+                    path: name.as_str().to_string(),
                     size: roots.src_stat.size,
                 }]
             } else {

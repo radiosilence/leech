@@ -421,7 +421,7 @@ async fn picked(
         .zip(&files)
         .filter(|(_, rf)| pick.matches(&inner(rf)))
         .map(|(f, rf)| Item {
-            path: inner(rf).to_string(),
+            path: inner(rf).as_str().to_string(),
             size: info.files[f].length,
         })
         .collect();
