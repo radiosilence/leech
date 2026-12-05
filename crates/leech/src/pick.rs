@@ -269,7 +269,7 @@ mod tests {
     async fn without_a_chooser_every_match_is_taken() {
         let p = pick(&["*"]);
         assert_eq!(p.choose(items(&["a", "b"]), None).await.unwrap(), set(&["a", "b"]));
-        assert!(p.choose(Vec::new(), None).await.is_err());
+        assert!(pick(&["*"]).choose(Vec::new(), None).await.is_err());
     }
 
     #[tokio::test]
