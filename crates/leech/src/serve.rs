@@ -232,7 +232,12 @@ mod session {
         }
         sweep(&dir);
         if attach {
-            println!("LEECH-NOSESSION");
+            let taken = dir.join(format!("{id}.taken"));
+            if std::fs::remove_file(&taken).is_ok() {
+                println!("LEECH-TAKEN");
+            } else {
+                println!("LEECH-NOSESSION");
+            }
             return Ok(());
         }
         let _ = std::fs::remove_file(&sock);
@@ -256,7 +261,8 @@ mod session {
     /// Removes the files of sessions that ended without doing so themselves,
     /// killed outright or by a reboot: their sockets refuse connections. A
     /// socket less than a minute old is left, in case its session is still
-    /// starting.
+    /// starting. Marks left by [`claim`] go once nobody can come back for
+    /// them.
     fn sweep(dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
@@ -264,10 +270,15 @@ mod session {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(60)));
+            let older = |than| {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > than))
+            };
+            if path.extension().is_some_and(|x| x == "taken") && older(LINGER) {
+                let _ = std::fs::remove_file(&path);
+            }
+            let old = older(Duration::from_secs(60));
             if path.extension().is_some_and(|x| x == "sock")
                 && old
                 && UnixStream::connect(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
@@ -452,7 +463,9 @@ mod session {
     /// same: one left waiting by a run that was interrupted, say. Two
     /// sessions writing the same part files would spoil each other's work,
     /// and one serving a run that has been started again is waiting for
-    /// nobody; the newest wins.
+    /// nobody; the newest wins. The session ended is marked as taken over,
+    /// so that a run still using it stops when it tries to reattach rather
+    /// than starting again and taking it back.
     fn claim(dir: &Path, id: &str, kind: &str, value: &str) {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries.flatten() {
@@ -466,6 +479,7 @@ mod session {
                 {
                     continue;
                 }
+                let _ = std::fs::write(dir.join(format!("{other}.taken")), "");
                 if let Ok(mut s) = UnixStream::connect(dir.join(format!("{other}.sock"))) {
                     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = s.write_all(b"{\"id\":0,\"op\":\"bye\"}\n");

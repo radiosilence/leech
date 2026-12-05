@@ -218,6 +218,13 @@ impl Ssh {
             if l.starts_with("LEECH-NOSESSION") {
                 return Err(Gone(format!("the session on {} has ended", self.host)).into());
             }
+            if l.starts_with("LEECH-TAKEN") {
+                return Err(Taken(format!(
+                    "another run of this copy took over the session on {}",
+                    self.host
+                ))
+                .into());
+            }
             if let Some(rest) = l.strip_prefix(HELLO) {
                 break rest.split_whitespace().map(str::to_string).collect::<Vec<_>>();
             }
@@ -348,6 +355,12 @@ pub type Note = Arc<dyn Fn(String) + Send + Sync>;
 #[error("{0}")]
 struct Gone(String);
 
+/// Another run claimed the session on the host, which then ended: starting
+/// again would only take it back.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Taken(String);
+
 /// A started `leech serve`, past its hello line.
 struct Conn {
     stdin: ChildStdin,
@@ -436,6 +449,10 @@ async fn supervise(mut s: Supervisor) {
             match s.ssh.open(&args, &*quiet).await {
                 Ok(conn) => break conn,
                 Err(e) if e.is::<Gone>() => return s.inner.close(e.to_string()),
+                Err(e) if e.is::<Taken>() => {
+                    s.inner.pending.lock().unwrap().taken = true;
+                    return s.inner.close(e.to_string());
+                }
                 Err(e) => {
                     failures += 1;
                     let msg = format!("{e:#}");
@@ -513,6 +530,9 @@ struct Pending {
     calls: HashMap<u64, (Answer, Vec<u8>)>,
     /// Why the connection closed, once it has for good.
     closed: Option<String>,
+    /// It closed because another run took the session over: not worth
+    /// starting again.
+    taken: bool,
 }
 
 struct Shared {
@@ -545,6 +565,9 @@ pub struct Remote {
 
 impl Remote {
     fn lost(&self, why: &str) -> anyhow::Error {
+        if self.inner.pending.lock().unwrap().taken {
+            return anyhow::anyhow!("{why}");
+        }
         Lost(format!("lost the connection to {}: {why}", self.inner.host)).into()
     }
 
@@ -553,12 +576,15 @@ impl Remote {
         let (tx, rx) = oneshot::channel();
         let mut line = serde_json::to_vec(&ClientMsg { id, req })?;
         line.push(b'\n');
-        {
+        let closed = {
             let mut p = self.inner.pending.lock().unwrap();
-            if let Some(why) = &p.closed {
-                return Err(self.lost(why));
+            if p.closed.is_none() {
+                p.calls.insert(id, (tx, line.clone()));
             }
-            p.calls.insert(id, (tx, line.clone()));
+            p.closed.clone()
+        };
+        if let Some(why) = closed {
+            return Err(self.lost(&why));
         }
         let written = {
             let mut w = self.writer.lock().await;

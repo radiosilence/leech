@@ -448,6 +448,33 @@ fn a_new_run_takes_over_from_a_session_left_waiting() {
     }
 }
 
+#[test]
+fn the_same_copy_run_twice_at_once_stops_the_older() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let data = bytes(24_000_000, 19);
+    let src = home.join("big.bin");
+    fs::write(&src, &data).unwrap();
+    let first = leech(home)
+        .args(["--limit", "4M"])
+        .arg(&src)
+        .arg("twice:got.bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually("the transfer to start", || home.join(".got.bin.leech.part").exists());
+    run(leech(home).arg(&src).arg("twice:got.bin"));
+    assert_eq!(fs::read(home.join("got.bin")).unwrap(), data);
+    // The older run stops rather than starting again and taking the
+    // session back, which would have the two take turns for ever.
+    let out = first.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("took over"), "{err}");
+    eventually("every session to stop", || host_sessions(home) == 0);
+}
+
 /// A home whose session sockets fit in the cache directory, so that they
 /// are not shared with other tests in /tmp/leech-UID.
 fn short_home() -> tempfile::TempDir {
