@@ -635,8 +635,14 @@ fn a_copy_stopped_by_a_signal_takes_its_ssh_with_it() {
         let out = child.wait_with_output().unwrap();
         assert!(!out.status.success(), "{}", stderr(&out));
         eventually("its ssh to exit", || {
-            ssh.iter()
-                .all(|p| !Command::new("kill").args(["-0", p]).status().unwrap().success())
+            ssh.iter().all(|p| {
+                !Command::new("kill")
+                    .args(["-0", p])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            })
         });
     }
 }
