@@ -2,7 +2,7 @@
 //! arrives.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use crate::bitfield::Bitfield;
 use crate::picker::{ConnId, Order, Picker};
 use crate::session::SessionInner;
 use crate::storage::{Storage, hash_piece};
-use crate::transport::PeerAddr;
+use crate::transport::{Link, PeerAddr, Via};
 use crate::wire::{BlockRef, Handshake};
 
 /// What a torrent should do, given when it is added to a session.
@@ -98,6 +98,10 @@ pub(crate) struct PeerCounters {
     pub rate_down: AtomicU64,
     pub rate_up: AtomicU64,
     pub outstanding: AtomicU64,
+    /// The peer is choking us.
+    pub peer_choking: AtomicBool,
+    /// We want something the peer has.
+    pub am_interested: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +109,9 @@ pub struct PeerStats {
     pub conn: ConnId,
     pub addr: PeerAddr,
     pub outgoing: bool,
+    /// The route the connection took.
+    pub via: Via,
+    pub tls: bool,
     pub client: Option<String>,
     pub downloaded: u64,
     pub uploaded: u64,
@@ -114,6 +121,14 @@ pub struct PeerStats {
     pub outstanding: u64,
     /// Pieces the peer says it has.
     pub peer_pieces: u32,
+    /// The peer will not send us anything until it unchokes us.
+    pub peer_choking: bool,
+    /// We want something the peer has.
+    pub am_interested: bool,
+    /// We are not sending the peer anything.
+    pub am_choking: bool,
+    /// The peer wants something we have.
+    pub peer_interested: bool,
     pub connected_for: Duration,
 }
 
@@ -149,7 +164,7 @@ pub(crate) struct PeerEntry {
     pub counters: Arc<PeerCounters>,
     pub client: Option<String>,
     pub since: Instant,
-    pub outgoing: bool,
+    pub link: Link,
     pub interested: bool,
     pub choked: bool,
     pub last_unchoked: Option<Instant>,
@@ -343,7 +358,9 @@ impl Torrent {
                 .map(|(&conn, p)| PeerStats {
                     conn,
                     addr: p.addr.clone(),
-                    outgoing: p.outgoing,
+                    outgoing: p.link.via != Via::Incoming,
+                    via: p.link.via,
+                    tls: p.link.tls,
                     client: p.client.clone(),
                     downloaded: p.counters.downloaded.load(Ordering::Relaxed),
                     uploaded: p.counters.uploaded.load(Ordering::Relaxed),
@@ -351,6 +368,10 @@ impl Torrent {
                     rate_up: p.counters.rate_up.load(Ordering::Relaxed),
                     outstanding: p.counters.outstanding.load(Ordering::Relaxed),
                     peer_pieces: p.bits.count(),
+                    peer_choking: p.counters.peer_choking.load(Ordering::Relaxed),
+                    am_interested: p.counters.am_interested.load(Ordering::Relaxed),
+                    am_choking: p.choked,
+                    peer_interested: p.interested,
                     connected_for: now.duration_since(p.since),
                 })
                 .collect(),
@@ -408,7 +429,7 @@ impl TorrentShared {
         &self,
         addr: PeerAddr,
         theirs: &Handshake,
-        outgoing: bool,
+        link: Link,
         tx: mpsc::UnboundedSender<Cmd>,
     ) -> Option<(ConnId, Arc<PeerCounters>)> {
         let mut s = self.state.lock().unwrap();
@@ -426,7 +447,10 @@ impl TorrentShared {
         }
         let id = s.next_conn;
         s.next_conn += 1;
-        let counters = Arc::new(PeerCounters::default());
+        let counters = Arc::new(PeerCounters {
+            peer_choking: AtomicBool::new(true),
+            ..PeerCounters::default()
+        });
         s.peers.insert(
             id,
             PeerEntry {
@@ -437,7 +461,7 @@ impl TorrentShared {
                 counters: counters.clone(),
                 client: None,
                 since: Instant::now(),
-                outgoing,
+                link,
                 interested: false,
                 choked: true,
                 last_unchoked: None,
@@ -616,10 +640,10 @@ async fn dialer(t: Arc<TorrentShared>) {
             let t = t.clone();
             tokio::spawn(async move {
                 match crate::session::dial(&t, &addr).await {
-                    Ok((stream, theirs)) => {
+                    Ok((stream, theirs, link)) => {
                         t.dial_done(&addr, true, None);
                         let since = Instant::now();
-                        let (r, moved) = crate::peer::run(t.clone(), stream, theirs, addr.clone(), true).await;
+                        let (r, moved) = crate::peer::run(t.clone(), stream, theirs, addr.clone(), link).await;
                         let refused = matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists);
                         t.dial_closed(&addr, since.elapsed(), moved, refused);
                     }

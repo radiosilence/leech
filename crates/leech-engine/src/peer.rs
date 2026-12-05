@@ -23,7 +23,7 @@ use crate::bitfield::Bitfield;
 use crate::ext::{ExtHandshake, METADATA_PIECE, MetadataMsg, UT_METADATA};
 use crate::picker::{BlockOutcome, ConnId};
 use crate::torrent::{Cmd, Event, PeerCounters, State, TorrentShared};
-use crate::transport::{PeerAddr, PeerStream};
+use crate::transport::{Link, PeerAddr, PeerStream};
 use crate::wire::{BLOCK, BlockRef, Codec, Handshake, Message};
 
 /// Requests we queue for one peer, and advertise as `reqq`.
@@ -103,10 +103,10 @@ pub(crate) async fn run(
     stream: PeerStream,
     theirs: Handshake,
     addr: PeerAddr,
-    outgoing: bool,
+    link: Link,
 ) -> (io::Result<()>, u64) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let Some((id, counters)) = t.register(addr.clone(), &theirs, outgoing, cmd_tx) else {
+    let Some((id, counters)) = t.register(addr.clone(), &theirs, link, cmd_tx) else {
         return (Err(refused()), 0);
     };
     let (rd, wr) = tokio::io::split(stream);
@@ -274,6 +274,21 @@ impl Conn {
         self.send(if choke { Message::Choke } else { Message::Unchoke })
     }
 
+    fn set_peer_choking(&mut self, choking: bool) {
+        self.peer_choking = choking;
+        self.counters.peer_choking.store(choking, Ordering::Relaxed);
+    }
+
+    fn set_interested(&mut self, interested: bool) -> io::Result<()> {
+        self.am_interested = interested;
+        self.counters.am_interested.store(interested, Ordering::Relaxed);
+        self.send(if interested {
+            Message::Interested
+        } else {
+            Message::NotInterested
+        })
+    }
+
     fn release_all(&mut self) {
         if self.outstanding.is_empty() {
             return;
@@ -295,12 +310,7 @@ impl Conn {
                 .unwrap_or(false)
         };
         if wants != self.am_interested {
-            self.am_interested = wants;
-            self.send(if wants {
-                Message::Interested
-            } else {
-                Message::NotInterested
-            })?;
+            self.set_interested(wants)?;
         }
         Ok(())
     }
@@ -324,10 +334,10 @@ impl Conn {
             Message::KeepAlive | Message::Suggest(_) | Message::AllowedFast(_) | Message::Port(_) => {}
             Message::Unknown { .. } => {}
             Message::Choke => {
-                self.peer_choking = true;
+                self.set_peer_choking(true);
                 self.release_all();
             }
-            Message::Unchoke => self.peer_choking = false,
+            Message::Unchoke => self.set_peer_choking(false),
             Message::Interested | Message::NotInterested => {
                 let interested = matches!(msg, Message::Interested);
                 let unchoke_now = {
@@ -575,8 +585,7 @@ impl Conn {
             Cmd::Choke(choke) => self.set_choke(choke)?,
             Cmd::NotInterested => {
                 if self.am_interested {
-                    self.am_interested = false;
-                    self.send(Message::NotInterested)?;
+                    self.set_interested(false)?;
                 }
             }
         }
@@ -655,8 +664,7 @@ impl Conn {
             .outstanding
             .store(self.outstanding.len() as u64, Ordering::Relaxed);
         if picked.is_empty() && self.outstanding.is_empty() && self.t.is_complete() && self.am_interested {
-            self.am_interested = false;
-            self.send(Message::NotInterested)?;
+            self.set_interested(false)?;
         }
         self.scratch = picked;
         Ok(())

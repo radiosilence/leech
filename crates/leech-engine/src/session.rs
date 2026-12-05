@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::torrent::{Torrent, TorrentShared, TorrentSpec};
-use crate::transport::{Connector, PeerAddr, PeerStream};
+use crate::transport::{Connector, Link, PeerAddr, PeerStream, Via};
 use crate::wire::Handshake;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -171,13 +171,17 @@ async fn incoming(s: &Arc<SessionInner>, tcp: tokio::net::TcpStream, remote: Soc
         return Err(io::Error::other(format!("no torrent {}", theirs.info_hash)));
     };
     Handshake::new(t.hash, s.peer_id, s.dht).write(&mut stream).await?;
-    crate::peer::run(t, stream, theirs, PeerAddr::Ip(remote), false).await.0
+    let link = Link {
+        via: Via::Incoming,
+        tls: s.tls_server.is_some(),
+    };
+    crate::peer::run(t, stream, theirs, PeerAddr::Ip(remote), link).await.0
 }
 
 /// Connects to `addr` and exchanges handshakes for `t`.
-pub(crate) async fn dial(t: &Arc<TorrentShared>, addr: &PeerAddr) -> io::Result<(PeerStream, Handshake)> {
+pub(crate) async fn dial(t: &Arc<TorrentShared>, addr: &PeerAddr) -> io::Result<(PeerStream, Handshake, Link)> {
     let s = &t.session;
-    let mut stream = s.connector.connect(addr).await?;
+    let (mut stream, link) = s.connector.connect_link(addr).await?;
     let theirs = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         Handshake::new(t.hash, s.peer_id, s.dht).write(&mut stream).await?;
         Handshake::read(&mut stream).await
@@ -193,7 +197,7 @@ pub(crate) async fn dial(t: &Arc<TorrentShared>, addr: &PeerAddr) -> io::Result<
     if theirs.peer_id == s.peer_id {
         return Err(io::Error::other("connected to ourselves"));
     }
-    Ok((stream, theirs))
+    Ok((stream, theirs, link))
 }
 
 #[cfg(test)]

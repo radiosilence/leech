@@ -126,9 +126,11 @@ The host always listens and the machine running `leech` always connects, so only
 
 ## Output
 
-On a terminal, progress is a few lines redrawn in place: hashing, checking what the receiver already has, then copying with its rate, time left and connections. `-v` lists each file as it completes; `-q` prints only errors. Sizes are decimal (1 MB = 1000 kB).
+On a terminal, progress is a few lines redrawn in place: hashing, checking what the receiver already has, then copying with its rate, time left and connections. Below the totals, as a torrent client would, come the files in progress (bytes verified of each, and its rate) and the data connections (address, route, TLS, rates, and whether each is receiving, sending, choked or waiting). Only the busiest four of each are listed, with a count of the rest, so the view stays the same height however many files or connections there are. Connections are shown as the receiving end sees them, since that end has the whole picture of what has arrived. `-v` lists each file as it completes; `-q` prints only errors. Sizes are decimal (1 MB = 1000 kB).
 
-`--json` prints one JSON object per line on stdout instead: phases, the plan, progress events from either side, and a final `{"type":"done",…}` or `{"type":"error",…}`.
+When stderr is not a terminal, progress is one plain line every ten seconds, naming the busiest file.
+
+`--json` prints one JSON object per line on stdout instead: phases, the plan, progress events from either side, and a final `{"type":"done",…}` or `{"type":"error",…}`. Progress events carry the files in progress (`active`, busiest first, with `files_active` counting them all) and the connections (`peers`), so scripts see what the terminal view shows.
 
 ## Public torrents
 

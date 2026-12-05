@@ -27,4 +27,4 @@ pub use picker::{ConnId, Order};
 pub use session::{Session, SessionConfig, new_peer_id};
 pub use storage::{FileStorage, MemStorage, Storage, hash_piece};
 pub use torrent::{Event, PeerStats, Stats, Torrent, TorrentSpec};
-pub use transport::{Connector, PeerAddr, Proxy, Route};
+pub use transport::{Connector, Link, PeerAddr, Proxy, Route, Via};

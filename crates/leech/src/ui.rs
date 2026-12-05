@@ -104,8 +104,86 @@ fn percent(done: u64, total: u64) -> u64 {
     done.saturating_mul(100).checked_div(total).unwrap_or(100)
 }
 
+/// Files in progress the terminal view lists.
+const FILES_SHOWN: usize = 4;
+/// Connections the terminal view lists.
+const CONNS_SHOWN: usize = 4;
+
 /// A status line: its label, how far along a bar it is, and the rest.
-type Status = (&'static str, Option<(u64, u64)>, String);
+/// Detail lines (single files and connections) are left out of plain
+/// output.
+struct Status {
+    label: &'static str,
+    bar: Option<(u64, u64)>,
+    rest: String,
+    detail: bool,
+}
+
+impl Status {
+    fn new(label: &'static str, bar: Option<(u64, u64)>, rest: String) -> Status {
+        Status {
+            label,
+            bar,
+            rest,
+            detail: false,
+        }
+    }
+
+    fn detail(bar: Option<(u64, u64)>, rest: String) -> Status {
+        Status {
+            label: "",
+            bar,
+            rest,
+            detail: true,
+        }
+    }
+}
+
+/// Lines for the busiest files in progress, then a count of the rest.
+fn file_lines(s: &Snapshot, lines: &mut Vec<Status>) {
+    for f in s.active.iter().take(FILES_SHOWN) {
+        lines.push(Status::detail(
+            Some((f.done, f.size)),
+            format!(
+                "{} / {}  {}  {}",
+                units::bytes(f.done),
+                units::bytes(f.size),
+                units::rate(f.rate),
+                f.path
+            ),
+        ));
+    }
+    let more = s.files_active.saturating_sub(FILES_SHOWN as u64);
+    if more > 0 {
+        lines.push(Status::detail(None, format!("{more} more in progress")));
+    }
+}
+
+/// Lines for the busiest connections, then a count of the rest.
+fn conn_lines(s: &Snapshot, lines: &mut Vec<Status>) {
+    for (i, p) in s.peers.iter().take(CONNS_SHOWN).enumerate() {
+        let mut line = Status::detail(
+            None,
+            format!(
+                "{}  {}{}  ↓ {}  ↑ {}  {}",
+                p.addr,
+                p.route,
+                if p.tls { " tls" } else { "" },
+                units::rate(p.rate_down),
+                units::rate(p.rate_up),
+                p.state()
+            ),
+        );
+        if i == 0 {
+            line.label = "conns";
+        }
+        lines.push(line);
+    }
+    let more = (s.connections as usize).saturating_sub(CONNS_SHOWN.min(s.peers.len()));
+    if more > 0 && !s.peers.is_empty() {
+        lines.push(Status::detail(None, format!("{more} more")));
+    }
+}
 
 impl View {
     fn new(style: Style, verbose: bool) -> View {
@@ -285,28 +363,32 @@ impl View {
             return Vec::new();
         };
         match phase {
-            Phase::Connecting => vec![("connecting", None, String::new())],
-            Phase::Scanning => vec![("scanning", None, String::new())],
+            Phase::Connecting => vec![Status::new("connecting", None, String::new())],
+            Phase::Scanning => vec![Status::new("scanning", None, String::new())],
             Phase::Hashing => {
                 let (done, total, cached) = self.hashing;
                 let mut rest = format!("{} / {}", units::bytes(done), units::bytes(total));
                 if cached > 0 {
                     rest.push_str(&format!("  {} cached", units::bytes(cached)));
                 }
-                vec![("hashing", Some((done, total)), rest)]
+                vec![Status::new("hashing", Some((done, total)), rest)]
             }
             Phase::Checking => {
                 let (done, total) = self.checking;
-                vec![(
+                vec![Status::new(
                     "checking",
                     Some((done, total)),
                     format!("{} / {} already here", units::bytes(done), units::bytes(total)),
                 )]
             }
-            Phase::Metadata => vec![("metadata", None, "asking peers what the torrent holds".into())],
+            Phase::Metadata => vec![Status::new(
+                "metadata",
+                None,
+                "asking peers what the torrent holds".into(),
+            )],
             Phase::Seeding => {
                 let s = &self.snap;
-                vec![(
+                let mut lines = vec![Status::new(
                     "seeding",
                     None,
                     format!(
@@ -316,7 +398,9 @@ impl View {
                         units::bytes(s.uploaded),
                         units::rate(s.upload_rate)
                     ),
-                )]
+                )];
+                conn_lines(s, &mut lines);
+                lines
             }
             Phase::Transferring | Phase::Downloading => {
                 let s = &self.snap;
@@ -326,7 +410,7 @@ impl View {
                     (left, rate) => units::duration(left / rate),
                 };
                 let mut lines = vec![
-                    (
+                    Status::new(
                         if phase == Phase::Downloading {
                             "getting"
                         } else {
@@ -341,20 +425,22 @@ impl View {
                             s.connections
                         ),
                     ),
-                    (
+                    Status::new(
                         "files",
                         None,
                         format!("{} / {}  {}", s.files_done, s.files_total, self.last_file),
                     ),
                 ];
+                file_lines(s, &mut lines);
+                conn_lines(s, &mut lines);
                 if s.connections == 0
                     && let Some(w) = &self.waiting
                 {
-                    lines.push(("waiting", None, w.clone()));
+                    lines.push(Status::new("waiting", None, w.clone()));
                 }
                 lines
             }
-            Phase::Finishing => vec![("finishing", None, String::new())],
+            Phase::Finishing => vec![Status::new("finishing", None, String::new())],
         }
     }
 
@@ -362,9 +448,22 @@ impl View {
         match self.style {
             Style::Tty => self.draw_tty(),
             Style::Plain if self.last_plain.elapsed() >= Duration::from_secs(10) => {
-                for (label, bar, rest) in self.status() {
+                let busiest = self.snap.active.first().map(|f| f.path.to_string());
+                for Status {
+                    label,
+                    bar,
+                    rest,
+                    detail,
+                } in self.status()
+                {
+                    if detail {
+                        continue;
+                    }
                     if let Some((done, total)) = bar.filter(|b| b.1 > 0) {
-                        let line = format!("{label} {}%  {rest}", percent(done, total));
+                        let mut line = format!("{label} {}%  {rest}", percent(done, total));
+                        if let Some(path) = busiest.as_ref().filter(|_| label == "copying" || label == "getting") {
+                            line.push_str(&format!("  now {path}"));
+                        }
                         if line != self.last_plain_line {
                             eprintln!("{line}");
                             self.last_plain_line = line;
@@ -378,7 +477,8 @@ impl View {
     }
 
     fn draw_tty(&mut self) {
-        let width = terminal::size().map_or(80, |(w, _)| w as usize).max(30) - 1;
+        let (width, rows) = terminal::size().map_or((80, 24), |(w, h)| (w as usize, h as usize));
+        let width = width.max(30) - 1;
         let mut err = std::io::stderr().lock();
         if self.drawn > 0 {
             let _ = queue!(err, cursor::MoveToPreviousLine(self.drawn as u16));
@@ -397,13 +497,16 @@ impl View {
             }
             let _ = out.flush();
         }
-        let lines = self.status();
+        let mut lines = self.status();
+        // Never more lines than the terminal holds, or the redraw could not
+        // move back up over them.
+        lines.truncate(rows.saturating_sub(1).max(1));
         // A status line wider than the terminal (resized mid-draw, or a
         // character the terminal draws wider than expected) is clipped
         // rather than wrapped, so the next redraw moves up exactly as many
         // rows as were drawn.
         let _ = queue!(err, terminal::DisableLineWrap);
-        for (label, bar, rest) in &lines {
+        for Status { label, bar, rest, .. } in &lines {
             let mut used = 12;
             let _ = write!(err, "{:>10}  ", label.cyan());
             if let Some((done, total)) = *bar {
@@ -441,5 +544,66 @@ mod tests {
         assert_eq!(fit("日本語", 4), "日本");
         assert_eq!(percent(1, 0), 100);
         assert_eq!(percent(1, 3), 33);
+    }
+
+    fn busy_snapshot(files: u64, conns: u32) -> Snapshot {
+        use crate::proto::{FileProgress, PeerProgress};
+        Snapshot {
+            verified: 50,
+            total: 100,
+            connections: conns,
+            files_total: files,
+            files_active: files,
+            active: (0..files)
+                .map(|i| FileProgress {
+                    path: leech_backend::RelPath::new(&format!("f{i}")).unwrap(),
+                    done: 1,
+                    size: 2,
+                    rate: 10,
+                })
+                .collect(),
+            peers: (0..conns)
+                .map(|i| PeerProgress {
+                    addr: format!("127.0.0.1:{}", 7000 + i),
+                    route: "command".into(),
+                    tls: true,
+                    rate_down: 1000,
+                    rate_up: 0,
+                    downloaded: 1,
+                    uploaded: 0,
+                    choked: false,
+                    interested: true,
+                    outstanding: 3,
+                    client: None,
+                })
+                .collect(),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn lists_the_busiest_files_and_connections_and_counts_the_rest() {
+        let mut v = View::new(Style::Plain, false);
+        v.phase = Some(Phase::Transferring);
+        v.snap = busy_snapshot(10, 6);
+        let lines = v.status();
+        let rests: Vec<&str> = lines.iter().map(|l| l.rest.as_str()).collect();
+        // Totals, files, four files and a count, four connections and a count.
+        assert_eq!(lines.len(), 2 + FILES_SHOWN + 1 + CONNS_SHOWN + 1, "{rests:#?}");
+        assert!(rests[2].ends_with("f0"), "{rests:#?}");
+        assert_eq!(rests[6], "6 more in progress");
+        assert_eq!(lines[7].label, "conns");
+        assert!(rests[7].starts_with("127.0.0.1:7000  command tls"), "{rests:#?}");
+        assert!(rests[7].ends_with("receiving"), "{rests:#?}");
+        assert_eq!(rests[11], "2 more");
+        assert_eq!(lines.iter().filter(|l| !l.detail).count(), 2);
+
+        // Nothing past what there is.
+        v.snap = busy_snapshot(2, 1);
+        assert_eq!(v.status().len(), 2 + 2 + 1);
+
+        v.phase = Some(Phase::Seeding);
+        v.snap = busy_snapshot(0, 3);
+        assert_eq!(v.status().len(), 1 + 3);
     }
 }

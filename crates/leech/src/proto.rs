@@ -296,6 +296,95 @@ pub struct Snapshot {
     pub wasted: u64,
     pub hash_failures: u64,
     pub reconnects: u64,
+    /// Files partly received, busiest first, at most [`ACTIVE_FILES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active: Vec<FileProgress>,
+    /// Files partly received, counting those left out of `active`.
+    #[serde(default)]
+    pub files_active: u64,
+    /// The data connections as this end sees them, busiest first, at most
+    /// [`PEERS_SHOWN`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerProgress>,
+}
+
+/// Most files in progress a [`Snapshot`] lists.
+pub const ACTIVE_FILES: usize = 32;
+/// Most connections a [`Snapshot`] lists.
+pub const PEERS_SHOWN: usize = 64;
+
+/// A file partly received.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileProgress {
+    pub path: RelPath,
+    /// Bytes of the file in verified pieces.
+    pub done: u64,
+    pub size: u64,
+    /// Bytes a second verified, smoothed.
+    pub rate: u64,
+}
+
+/// One data connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerProgress {
+    pub addr: String,
+    /// `direct`, `socks5`, `http`, `command` (such as `ssh -W`) or
+    /// `incoming`.
+    pub route: String,
+    pub tls: bool,
+    /// Bytes a second received and sent, smoothed.
+    pub rate_down: u64,
+    pub rate_up: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    /// The peer is not sending to us.
+    pub choked: bool,
+    /// We want something the peer has.
+    pub interested: bool,
+    /// Requests waiting on the peer.
+    pub outstanding: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+}
+
+impl PeerProgress {
+    /// The busiest `PEERS_SHOWN` of `peers`, busiest first.
+    pub fn list(peers: &[leech_engine::PeerStats]) -> Vec<PeerProgress> {
+        let mut order: Vec<&leech_engine::PeerStats> = peers.iter().collect();
+        order.sort_unstable_by_key(|p| std::cmp::Reverse(p.rate_down + p.rate_up));
+        order
+            .into_iter()
+            .take(PEERS_SHOWN)
+            .map(|p| PeerProgress {
+                addr: p.addr.to_string(),
+                route: p.via.as_str().to_string(),
+                tls: p.tls,
+                rate_down: p.rate_down,
+                rate_up: p.rate_up,
+                downloaded: p.downloaded,
+                uploaded: p.uploaded,
+                choked: p.peer_choking,
+                interested: p.am_interested,
+                outstanding: p.outstanding,
+                client: p.client.clone(),
+            })
+            .collect()
+    }
+
+    /// What the connection is doing, in a word or two.
+    pub fn state(&self) -> &'static str {
+        if self.rate_down > 0 || self.outstanding > 0 {
+            "receiving"
+        } else if self.rate_up > 0 {
+            "sending"
+        } else if self.interested && self.choked {
+            "choked"
+        } else if self.interested {
+            "waiting"
+        } else {
+            "idle"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +428,44 @@ pub enum Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_without_detail_still_reads() {
+        let s: Snapshot = serde_json::from_str(
+            r#"{"verified":1,"total":2,"downloaded":1,"uploaded":0,"rate":0,"connections":1,
+                "files_done":0,"files_total":1,"wasted":0,"hash_failures":0,"reconnects":0}"#,
+        )
+        .unwrap();
+        assert!(s.active.is_empty() && s.peers.is_empty());
+        // Nor does one without detail carry empty lists.
+        assert!(!serde_json::to_string(&s).unwrap().contains("peers"));
+    }
+
+    #[test]
+    fn a_connection_says_what_it_is_doing() {
+        let mut p = PeerProgress {
+            addr: "127.0.0.1:1".into(),
+            route: "direct".into(),
+            tls: false,
+            rate_down: 0,
+            rate_up: 0,
+            downloaded: 0,
+            uploaded: 0,
+            choked: true,
+            interested: true,
+            outstanding: 0,
+            client: None,
+        };
+        assert_eq!(p.state(), "choked");
+        p.choked = false;
+        assert_eq!(p.state(), "waiting");
+        p.interested = false;
+        assert_eq!(p.state(), "idle");
+        p.rate_up = 1;
+        assert_eq!(p.state(), "sending");
+        p.outstanding = 1;
+        assert_eq!(p.state(), "receiving");
+    }
 
     #[test]
     fn messages_have_a_stable_shape() {

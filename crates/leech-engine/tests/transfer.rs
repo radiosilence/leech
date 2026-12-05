@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use leech_engine::tls::{Identity, Pinned};
 use leech_engine::{
-    Bitfield, Connector, Dht, Event, MemStorage, Order, PeerAddr, Session, SessionConfig, Torrent, TorrentSpec,
-    metadata, new_peer_id,
+    Bitfield, Connector, Dht, Event, MemStorage, Order, PeerAddr, PeerStats, Session, SessionConfig, Torrent,
+    TorrentSpec, Via, metadata, new_peer_id,
 };
 use leech_torrent::Info;
 use leech_torrent::create::{self, Options, Progress, SourceFile};
@@ -113,6 +113,18 @@ fn drain(events: &mut mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
     std::iter::from_fn(|| events.try_recv().ok()).collect()
 }
 
+/// The torrent's connections, once it has any.
+async fn peers_of(t: &Torrent) -> Vec<PeerStats> {
+    for _ in 0..200 {
+        let peers = t.stats().peers;
+        if !peers.is_empty() {
+            return peers;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no connections");
+}
+
 fn addr_of(s: &Session) -> PeerAddr {
     PeerAddr::Ip(s.local_addr().unwrap())
 }
@@ -121,7 +133,7 @@ fn addr_of(s: &Session) -> PeerAddr {
 async fn private_transfer_uses_several_connections() {
     let (info, data) = torrent(5 * 1024 * 1024 + 123, 64 * 1024, true);
     let seeder = listening(SessionConfig::default()).await;
-    seeder.add(TorrentSpec::new(
+    let seeding = seeder.add(TorrentSpec::new(
         info.clone(),
         Arc::new(Slow(MemStorage::new(data.clone()))),
         Bitfield::full(info.num_pieces()),
@@ -130,6 +142,10 @@ async fn private_transfer_uses_several_connections() {
     let receiver = Session::new(SessionConfig::default()).await.unwrap();
     let mut l = leech(&receiver, &info, private_receiver);
     l.torrent.add_peers([addr_of(&seeder)]);
+    let p = &peers_of(&l.torrent).await[0];
+    assert_eq!((p.via, p.tls, p.outgoing), (Via::Direct, false, true));
+    let p = &peers_of(&seeding).await[0];
+    assert_eq!((p.via, p.outgoing), (Via::Incoming, false));
     complete(&l.torrent, Duration::from_secs(30)).await;
 
     assert!(*l.storage.0.read().unwrap() == data);
@@ -155,7 +171,7 @@ async fn pinned_tls_transfer_and_wrong_pin() {
         ..SessionConfig::default()
     })
     .await;
-    seed(&seeder, &info, &data);
+    let seeding = seed(&seeder, &info, &data);
 
     let receiver = Session::new(SessionConfig {
         connector: Connector {
@@ -170,6 +186,10 @@ async fn pinned_tls_transfer_and_wrong_pin() {
     l.torrent.add_peers([addr_of(&seeder)]);
     complete(&l.torrent, Duration::from_secs(30)).await;
     assert!(*l.storage.0.read().unwrap() == data);
+    let p = &peers_of(&l.torrent).await[0];
+    assert_eq!((p.via, p.tls), (Via::Direct, true));
+    let p = &peers_of(&seeding).await[0];
+    assert_eq!((p.via, p.tls), (Via::Incoming, true));
 
     // A client pinned to some other certificate never gets in.
     let stranger = Identity::generate().unwrap();

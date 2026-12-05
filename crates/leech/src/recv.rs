@@ -8,10 +8,11 @@
 //! fetches only what is missing and a changed file only what changed. A file
 //! whose old version matches throughout is left in place.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use base64::Engine as _;
@@ -27,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::filter::PART_SUFFIX;
 use crate::net;
-use crate::proto::{Event, Net, RecvFile, Snapshot, Started, Summary};
+use crate::proto::{ACTIVE_FILES, Event, FileProgress, Net, PeerProgress, RecvFile, Snapshot, Started, Summary};
 
 /// A piece that fails its check this many times is given up on, with the
 /// files it holds: their source is most likely changing under the transfer.
@@ -264,6 +265,11 @@ struct Tracked {
     remaining: u32,
     in_place: bool,
     state: FileState,
+    /// Bytes of the file in verified pieces.
+    done: u64,
+    /// `done` at the last progress report, and the rate since, smoothed.
+    reported: u64,
+    rate: f64,
 }
 
 pub struct Receiving {
@@ -408,6 +414,13 @@ pub async fn receive_from(
     let torrent = swarm.session.add(spec);
     torrent.add_peers(swarm.peers);
 
+    let mut done = vec![0u64; info.files.len()];
+    for p in checked.have.ones() {
+        let r = info.piece_range(p);
+        for s in info.spans(r.start, r.end - r.start) {
+            done[s.file] += s.len;
+        }
+    }
     let tracked: Vec<Option<Tracked>> = (0..info.files.len())
         .map(|f| {
             let meta = metas[f].clone()?;
@@ -420,8 +433,17 @@ pub async fn receive_from(
                 remaining,
                 in_place: checked.in_place[f],
                 state: FileState::Pending,
+                done: done[f],
+                reported: done[f],
+                rate: 0.0,
             })
         })
+        .collect();
+    let active = tracked
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.as_ref().is_some_and(|t| t.done > 0 && t.remaining > 0))
+        .map(|(f, _)| f)
         .collect();
     let have_bytes = torrent.stats().verified_bytes;
     let cancel = CancellationToken::new();
@@ -439,6 +461,8 @@ pub async fn receive_from(
         reconnects: 0,
         failed: Vec::new(),
         counted: checked.have.clone(),
+        active,
+        last_report: Instant::now(),
     };
     tokio::spawn(finisher.run(rx, give_up_rx, cancel.clone(), result_tx));
     let port = swarm
@@ -474,6 +498,9 @@ struct Finisher {
     failed: Vec<(RelPath, String)>,
     /// Pieces counted off their files' `remaining`.
     counted: Bitfield,
+    /// Files partly verified and not yet finished.
+    active: BTreeSet<usize>,
+    last_report: Instant,
 }
 
 impl Finisher {
@@ -484,11 +511,19 @@ impl Finisher {
         }
         self.counted.set(p);
         let mut ready = Vec::new();
-        for f in files_of(&self.info, p) {
-            if let Some(t) = self.files[f].as_mut() {
+        let r = self.info.piece_range(p);
+        for s in self.info.spans(r.start, r.end - r.start) {
+            if let Some(t) = self.files[s.file].as_mut() {
                 t.remaining = t.remaining.saturating_sub(1);
-                if t.remaining == 0 && t.state == FileState::Pending {
-                    ready.push(f);
+                t.done += s.len;
+                if t.state != FileState::Pending {
+                    continue;
+                }
+                if t.remaining == 0 {
+                    self.active.remove(&s.file);
+                    ready.push(s.file);
+                } else {
+                    self.active.insert(s.file);
                 }
             }
         }
@@ -590,7 +625,37 @@ impl Finisher {
         }));
     }
 
-    fn progress(&self) {
+    /// The busiest files in progress, smoothing each one's rate.
+    fn active_files(&mut self) -> Vec<FileProgress> {
+        let secs = self.last_report.elapsed().as_secs_f64();
+        self.last_report = Instant::now();
+        let mut busy: Vec<(u64, u64, usize)> = Vec::with_capacity(self.active.len());
+        for &f in &self.active {
+            let Some(t) = self.files[f].as_mut() else { continue };
+            if secs > 0.0 {
+                let now = (t.done - t.reported) as f64 / secs;
+                t.rate += (now - t.rate) * 0.3;
+            }
+            t.reported = t.done;
+            busy.push((t.rate as u64, t.done, f));
+        }
+        busy.sort_unstable_by(|a, b| b.cmp(a));
+        busy.into_iter()
+            .take(ACTIVE_FILES)
+            .filter_map(|(rate, done, f)| {
+                let t = self.files[f].as_ref()?;
+                Some(FileProgress {
+                    path: t.dest.clone(),
+                    done,
+                    size: t.length,
+                    rate,
+                })
+            })
+            .collect()
+    }
+
+    fn progress(&mut self) {
+        let active = self.active_files();
         let s = self.torrent.stats();
         let _ = self.events.send(Event::Progress(Snapshot {
             verified: s.verified_bytes,
@@ -605,6 +670,9 @@ impl Finisher {
             wasted: s.wasted,
             hash_failures: s.hash_failures,
             reconnects: self.reconnects,
+            files_active: self.active.len() as u64,
+            active,
+            peers: PeerProgress::list(&s.peers),
         }));
     }
 
@@ -636,6 +704,7 @@ impl Finisher {
         .await
         .unwrap_or_else(|e| Err(io::Error::other(e)));
         let t = self.files[f].as_mut().expect("tracked above");
+        self.active.remove(&f);
         match r {
             Ok(()) => {
                 t.state = FileState::Done;
@@ -668,6 +737,7 @@ impl Finisher {
                 continue;
             }
             t.state = FileState::Failed;
+            self.active.remove(&f);
             let error = reason.to_string();
             self.failed.push((t.dest.clone(), error.clone()));
             let _ = self.events.send(Event::FileFailed {
