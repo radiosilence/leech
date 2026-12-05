@@ -72,7 +72,7 @@ impl Filter {
             return false;
         };
         if name.starts_with('.')
-            && (name.ends_with(PART_SUFFIX) || name.ends_with(crate::recv::EDGES_SUFFIX))
+            && (name.ends_with(PART_SUFFIX) || crate::recv::is_edges_name(name))
             && kind == Kind::File
         {
             return true;
@@ -126,6 +126,9 @@ mod tests {
         let f = filter(&[]);
         assert!(f.excludes(&rel("d/.big.iso.leech.part"), Kind::File));
         assert!(!f.excludes(&rel("d/big.iso.leech.part"), Kind::File));
-        assert!(f.excludes(&rel(".show.leech-pick"), Kind::File));
+        let record = format!(".show.{}.leech-pick", "0a".repeat(20));
+        assert!(f.excludes(&rel(&record), Kind::File));
+        assert!(!f.excludes(&rel(".show.leech-pick"), Kind::File));
+        assert!(!f.excludes(&rel(&format!(".{}.leech-pick", "0a".repeat(20))), Kind::File));
     }
 }

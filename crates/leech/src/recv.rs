@@ -116,24 +116,32 @@ struct Checked {
     /// without being fetched.
     trusted: Bitfield,
     in_place: Vec<bool>,
-    /// Files left out whose complete destination files serve the pieces
-    /// they share with files received.
-    lent: Vec<bool>,
 }
 
-/// Where [`Edges`] are kept for a multi-file torrent: beside its directory,
-/// so that nothing the torrent holds can be named the same.
+/// Where [`Edges`] are kept for a multi-file torrent:
+/// `.NAME.INFOHASH.leech-pick` beside its directory, so that nothing the
+/// torrent holds, nor another torrent's record, can be named the same.
 fn edges_path(info: &Info) -> Option<RelPath> {
-    let name = if info.name.len() + 1 + EDGES_SUFFIX.len() <= 255 {
-        format!(".{}{EDGES_SUFFIX}", info.name)
+    let hash = info.info_hash().hex();
+    let name = if info.name.len() + hash.len() + 2 + EDGES_SUFFIX.len() <= 255 {
+        info.name.clone()
     } else {
-        let h = leech_torrent::hex(&sha2::Sha256::digest(info.name.as_bytes())[..8]);
-        format!(".{h}{EDGES_SUFFIX}")
+        leech_torrent::hex(&sha2::Sha256::digest(info.name.as_bytes())[..8])
     };
-    info.multi_file.then(|| RelPath::new(&name).ok()).flatten()
+    info.multi_file
+        .then(|| RelPath::new(&format!(".{name}.{hash}{EDGES_SUFFIX}")).ok())
+        .flatten()
 }
 
-pub const EDGES_SUFFIX: &str = ".leech-pick";
+const EDGES_SUFFIX: &str = ".leech-pick";
+
+/// Whether `name` is that of a picked fetch's record.
+pub fn is_edges_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_suffix(EDGES_SUFFIX))
+        .and_then(|n| n.rsplit_once('.'))
+        .is_some_and(|(stem, hash)| !stem.is_empty() && hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// What picked fetches of a torrent know beyond the files they received.
 /// A piece can be verified only whole, so one shared with a file left out
@@ -179,7 +187,10 @@ impl Edges {
                 _ => Ok(()),
             };
         }
-        std::fs::write(at, serde_json::to_vec(self).map_err(io::Error::other)?)
+        let mut tmp = at.clone().into_os_string();
+        tmp.push(".tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self).map_err(io::Error::other)?)?;
+        std::fs::rename(&tmp, &at)
     }
 }
 
@@ -187,10 +198,12 @@ fn digest(bytes: &[u8]) -> String {
     leech_torrent::hex(&sha2::Sha256::digest(bytes))
 }
 
-/// Works out which pieces are already on disk, copying those found in old
-/// destination files into part files. The destination files of files left
-/// out (`others`) are read, never moved or written. Runs on blocking
-/// threads.
+/// Works out which of the pieces holding files received are already on
+/// disk, copying those found in old destination files into part files.
+/// Files left out are read where they would go (`others`) only to verify
+/// the pieces they share with files received; those pieces' bytes for them
+/// are copied to their part files, which are always where they are stored.
+/// Runs on blocking threads.
 fn check(
     info: &Arc<Info>,
     backend: &Arc<Local>,
@@ -234,6 +247,7 @@ fn check(
         Existing::None => false,
     };
     let candidates: Vec<u32> = (0..n)
+        .filter(|&p| files_of(info, p).any(|f| dests[f].is_some()))
         .filter(|&p| {
             let r = info.piece_range(p);
             info.spans(r.start, r.end - r.start)
@@ -246,7 +260,6 @@ fn check(
             have: Bitfield::new(n),
             trusted: Bitfield::new(n),
             in_place,
-            lent: vec![false; info.files.len()],
         });
     }
 
@@ -292,27 +305,7 @@ fn check(
         }
     });
     report(total);
-    let mut have = have.into_inner().unwrap();
-
-    // A file left out lends its destination's bytes only when every piece
-    // it shares with files received matched: the others are fetched, and
-    // written to its part file.
-    let mut lent = vec![false; info.files.len()];
-    for f in 0..info.files.len() {
-        if dests[f].is_some() || !matches!(existing[f], Existing::Old(_)) {
-            continue;
-        }
-        let shared: Vec<u32> = info
-            .file_pieces(f)
-            .filter(|&p| files_of(info, p).any(|g| dests[g].is_some()))
-            .collect();
-        lent[f] = shared.iter().all(|&p| have.get(p));
-        if !lent[f] {
-            for p in shared {
-                have.clear(p);
-            }
-        }
-    }
+    let have = have.into_inner().unwrap();
 
     let mut trusted = Bitfield::new(n);
     let mut buf = Vec::new();
@@ -361,7 +354,7 @@ fn check(
     }
     let copy_to: Vec<Option<RelPath>> = (0..info.files.len())
         .map(|f| match existing[f] {
-            Existing::Old(_) if dests[f].is_some() && !in_place[f] => parts[f].clone(),
+            Existing::Old(_) if !in_place[f] => parts[f].clone(),
             _ => None,
         })
         .collect();
@@ -398,7 +391,6 @@ fn check(
         have,
         trusted,
         in_place,
-        lent,
     })
 }
 
@@ -505,8 +497,8 @@ pub fn received_files(info: &Info) -> impl Iterator<Item = usize> + '_ {
 /// [`received_files`] going to `files[i]`, or left out where that is
 /// `None`. Only the pieces of the files received are fetched. Those shared
 /// with a file left out are written to its part file, as they must be
-/// whole to be verified, unless the left-out file is already complete at
-/// its destination. Once the transfer is complete, the part files made for
+/// whole to be verified, or copied there from the left-out file's own
+/// destination when that matches. Once the transfer is complete, the part files made for
 /// files left out, and directories made only for them, are removed, and
 /// [`Edges`] records the shared pieces so that the files received are found
 /// complete next time.
@@ -603,9 +595,7 @@ pub async fn receive_from(
 
     let paths = (0..info.files.len())
         .map(|f| {
-            if checked.lent[f] {
-                others[f].clone()
-            } else if checked.in_place[f] {
+            if checked.in_place[f] {
                 dests[f].clone()
             } else {
                 parts[f].clone()

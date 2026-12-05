@@ -822,7 +822,8 @@ fn shares_and_gets_a_public_torrent() {
     want.push("src/sub/f1.txt".into());
     want.sort();
     let mut kept = want.clone();
-    kept.insert(0, ".src.leech-pick".into());
+    let hash = magnet["magnet:?xt=urn:btih:".len()..].split('&').next().unwrap();
+    kept.insert(0, format!(".src.{hash}.leech-pick"));
     kept.push("src/sub/.f0.txt.leech.part".into());
     kept.sort();
     assert_eq!(files(&picked), kept);
