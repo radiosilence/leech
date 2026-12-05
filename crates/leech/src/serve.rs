@@ -5,7 +5,8 @@
 //! for [`SILENCE`] (the other end sends a heartbeat more often than that).
 //!
 //! With `--session ID` (Unix), the work happens in a session process
-//! detached from SSH, reached over a socket in the cache directory, and
+//! detached from SSH, reached over a socket in the cache directory (or
+//! `/tmp/leech-UID` where that path would be too long for a socket), and
 //! what SSH runs only relays stdio to it. When the connection drops, only
 //! the relay ends: the session keeps its transfer going, peers reconnect to
 //! it as they can, and the other end attaches again with `--attach` when it
@@ -179,13 +180,26 @@ mod session {
 
     use super::*;
 
+    /// The longest socket path every Unix takes (macOS allows 104 bytes).
+    const SOCKET_PATH_MAX: usize = 100;
+
+    /// Where sessions keep their sockets: the cache directory, or when a
+    /// socket path there would be too long, a private directory in /tmp,
+    /// as tmux does.
     fn dir() -> anyhow::Result<PathBuf> {
-        let d = crate::hashcache::cache_dir()
-            .context("no cache directory for sessions")?
-            .join("sessions");
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let cached = crate::hashcache::cache_dir().map(|d| d.join("sessions"));
+        let d = match cached {
+            // A slash, a session id of up to 32 bytes, and ".sock".
+            Some(d) if d.as_os_str().len() + 38 <= SOCKET_PATH_MAX => d,
+            _ => PathBuf::from(format!("/tmp/leech-{}", unsafe { libc::getuid() })),
+        };
         std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
-        use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+        let meta = std::fs::metadata(&d)?;
+        if meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+            bail!("{} is not private to this user", d.display());
+        }
         Ok(d)
     }
 
@@ -194,7 +208,7 @@ mod session {
     /// that is gone instead). Called before any thread is started, so the
     /// session can be forked off.
     pub fn run(id: &str, attach: bool, unlink: bool) -> anyhow::Result<()> {
-        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             bail!("bad session id {id:?}");
         }
         let dir = dir()?;

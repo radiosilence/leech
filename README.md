@@ -105,7 +105,7 @@ Exit status is 0 when everything was copied, 23 when some files were not (as rsy
 
 leech behaves like a BitTorrent client: once a transfer has started, either end, or both, can lose the network, sleep, or move to another network entirely, and the transfer carries on when they can reach each other again, with nothing on either side starting over.
 
-- On the host, the transfer runs in a session process detached from SSH (`~/.cache/leech/sessions`). SSH only carries its control channel, through a small relay. When SSH drops, the session keeps its transfer and its listening port, and waits up to a day for this end to come back before stopping.
+- On the host, the transfer runs in a session process detached from SSH (its socket is in `~/.cache/leech/sessions`, or a private `/tmp/leech-UID` where that path would be too long for a socket). SSH only carries its control channel, through a small relay. When SSH drops, the session keeps its transfer and its listening port, and waits up to a day for this end to come back before stopping.
 - This end reconnects SSH in the background, for as long as it is left running, and picks the session up again; requests that were waiting for an answer get it. Data connections are reopened separately as soon as the two ends can reach each other, resolving the host's name again each time, so a host whose address changed is found again (over Tailscale, by its MagicDNS name).
 - Each data connection tries the direct path first and SSH (`ssh -W`) when that does not get through within a few seconds, so a host that moves behind a NAT, or loses its open port, is still reached.
 - A transfer that moves no data for `--stall` seconds (120) is reported and waited out, not abandoned.
