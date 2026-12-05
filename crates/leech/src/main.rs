@@ -307,8 +307,28 @@ fn completions(shell: &str) -> anyhow::Result<ExitCode> {
     let sh = shells
         .completer(shell)
         .ok_or_else(|| anyhow::anyhow!("no completion for {shell}"))?;
-    sh.write_registration("COMPLETE", "leech", "leech", "leech", &mut std::io::stdout().lock())?;
+    let mut buf = Vec::new();
+    sh.write_registration("COMPLETE", "leech", "leech", "leech", &mut buf)?;
+    let mut code = String::from_utf8(buf)?;
+    if shell == "zsh" {
+        code = autoloadable(&code);
+    }
+    std::io::Write::write_all(&mut std::io::stdout().lock(), code.as_bytes())?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// zsh code that also works as a completion file on `fpath`: autoloaded
+/// by the first tab, it completes at once instead of only registering
+/// itself for the next one.
+fn autoloadable(code: &str) -> String {
+    const REGISTER: &str = "compdef _clap_dynamic_completer_leech leech";
+    code.replacen(
+        REGISTER,
+        "if [[ $zsh_eval_context[-1] == loadautofunc ]]; then\n    \
+         _clap_dynamic_completer_leech \"$@\"\nelse\n    \
+         compdef _clap_dynamic_completer_leech leech\nfi",
+        1,
+    )
 }
 
 async fn run(cli: Cli) -> ExitCode {

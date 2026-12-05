@@ -1,0 +1,1 @@
+- **`leech completions zsh` works as a completion file.** Saved on `fpath` and autoloaded by the first tab, it completes at once instead of only registering itself for the next tab; sourced, it registers as before.
