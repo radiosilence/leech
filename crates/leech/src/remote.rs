@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -303,6 +303,7 @@ impl Ssh {
             pending: Mutex::new(Pending::default()),
             closed: CancellationToken::new(),
             closing: CancellationToken::new(),
+            reconnects: tokio::sync::watch::Sender::new(0),
         });
         let writer = Arc::new(tokio::sync::Mutex::new(Some(conn.stdin)));
         let child = Arc::new(Mutex::new(Some(conn.child)));
@@ -343,6 +344,7 @@ impl Ssh {
             child,
             next: AtomicU64::new(1),
             session,
+            stop_owed: AtomicBool::new(false),
         })
     }
 }
@@ -360,6 +362,11 @@ struct Gone(String);
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Taken(String);
+
+/// Whether `e` says another run took the session over.
+pub fn taken(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Taken>())
+}
 
 /// A started `leech serve`, past its hello line.
 struct Conn {
@@ -471,24 +478,31 @@ async fn supervise(mut s: Supervisor) {
                 }
             }
         };
-        (s.note)(format!("reconnected to {}", s.ssh.host));
-        let resend: Vec<Vec<u8>> = {
-            let p = s.inner.pending.lock().unwrap();
-            let mut calls: Vec<_> = p.calls.iter().map(|(id, (_, line))| (*id, line.clone())).collect();
-            calls.sort_by_key(|(id, _)| *id);
-            calls.into_iter().map(|(_, line)| line).collect()
-        };
-        let mut stdin = conn.stdin;
-        for line in resend {
-            if stdin.write_all(&line).await.is_err() {
-                break;
+        {
+            // Held until the new connection is in place: a call made
+            // meanwhile is either among those sent again or waits to send
+            // itself, never neither.
+            let mut writer = s.writer.lock().await;
+            let resend: Vec<Vec<u8>> = {
+                let p = s.inner.pending.lock().unwrap();
+                let mut calls: Vec<_> = p.calls.iter().map(|(id, (_, line))| (*id, line.clone())).collect();
+                calls.sort_by_key(|(id, _)| *id);
+                calls.into_iter().map(|(_, line)| line).collect()
+            };
+            let mut stdin = conn.stdin;
+            for line in resend {
+                if stdin.write_all(&line).await.is_err() {
+                    break;
+                }
             }
+            let _ = stdin.flush().await;
+            *writer = Some(stdin);
         }
-        let _ = stdin.flush().await;
-        *s.writer.lock().await = Some(stdin);
         *s.child.lock().unwrap() = Some(conn.child);
         s.stdout = conn.stdout;
         s.stderr = conn.stderr;
+        (s.note)(format!("reconnected to {}", s.ssh.host));
+        s.inner.reconnects.send_modify(|n| *n += 1);
     }
 }
 
@@ -550,6 +564,8 @@ struct Shared {
     closed: CancellationToken,
     /// Cancelled when this end is finishing: a drop is not reconnected.
     closing: CancellationToken,
+    /// Reconnections made so far.
+    reconnects: tokio::sync::watch::Sender<u64>,
 }
 
 impl Shared {
@@ -561,6 +577,19 @@ impl Shared {
     }
 }
 
+/// Removes a call from those waiting for an answer when it is dropped,
+/// answered or not.
+struct Forget<'a> {
+    inner: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.inner.pending.lock().unwrap().calls.remove(&self.id);
+    }
+}
+
 /// `leech serve` running on a host.
 pub struct Remote {
     inner: Arc<Shared>,
@@ -569,12 +598,14 @@ pub struct Remote {
     child: Arc<Mutex<Option<Child>>>,
     next: AtomicU64,
     session: Option<String>,
+    /// The last `stop` was given up on before the host answered it.
+    stop_owed: AtomicBool,
 }
 
 impl Remote {
     fn lost(&self, why: &str) -> anyhow::Error {
         if self.inner.pending.lock().unwrap().taken {
-            return anyhow::anyhow!("{why}");
+            return Taken(why.to_string()).into();
         }
         Lost(format!("lost the connection to {}: {why}", self.inner.host)).into()
     }
@@ -594,6 +625,10 @@ impl Remote {
         if let Some(why) = closed {
             return Err(self.lost(&why));
         }
+        // A call given up on (a timeout, a select that went another way) is
+        // not sent again after reconnecting: sent late, a `stop` meant for
+        // one copy would end the next.
+        let _forget = Forget { inner: &self.inner, id };
         let written = {
             let mut w = self.writer.lock().await;
             match w.as_mut() {
@@ -617,6 +652,11 @@ impl Remote {
                 Err(self.lost(why.as_deref().unwrap_or("the connection closed")))
             }
         }
+    }
+
+    /// Changes each time the connection is made again after a drop.
+    pub fn reconnects(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.reconnects.subscribe()
     }
 
     /// Resolves once the connection is gone for good.
@@ -680,14 +720,57 @@ impl Endpoint {
         }
     }
 
-    /// Stops any transfer and, for a host, closes the connection.
-    pub async fn close(&self) {
+    /// Stops any transfer, leaving the connection open for another.
+    pub async fn stop(&self) {
         match self {
             Endpoint::Local(w) => w.stop().await,
             Endpoint::Remote(r) => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), r.call(Request::Stop)).await;
-                r.close().await;
+                // Owed until answered, however this ends.
+                r.stop_owed.store(true, Ordering::Relaxed);
+                let stopped = tokio::time::timeout(Duration::from_secs(5), r.call(Request::Stop)).await;
+                if matches!(stopped, Ok(Ok(_))) {
+                    r.stop_owed.store(false, Ordering::Relaxed);
+                }
             }
+        }
+    }
+
+    /// Makes a stop that was given up on, waiting for the host to be
+    /// reachable if need be: a call given up on is not sent again after
+    /// reconnecting, and the next copy reuses the host's worker.
+    pub async fn settle(&self) -> anyhow::Result<()> {
+        if let Endpoint::Remote(r) = self
+            && r.stop_owed.load(Ordering::Relaxed)
+        {
+            r.call(Request::Stop).await?;
+            r.stop_owed.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Stops any transfer and, for a host, closes the connection, which
+    /// stops the host's work by itself (`bye` to a session, or the end of
+    /// its stdin).
+    pub async fn close(&self) {
+        match self {
+            Endpoint::Local(w) => w.stop().await,
+            Endpoint::Remote(r) => r.close().await,
+        }
+    }
+
+    /// Whether the connection to a host is gone for good.
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Endpoint::Local(_) => false,
+            Endpoint::Remote(r) => r.inner.closed.is_cancelled(),
+        }
+    }
+
+    /// For a host, what changes each time the connection is made again.
+    pub fn reconnects(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        match self {
+            Endpoint::Local(_) => None,
+            Endpoint::Remote(r) => Some(r.reconnects()),
         }
     }
 }

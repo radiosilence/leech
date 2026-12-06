@@ -95,7 +95,7 @@ struct CopyArgs {
     /// not wanted. With --delete, nothing outside the pick is deleted.
     #[arg(long, value_name = "PATTERN")]
     pick: Vec<String>,
-    /// After copying, keep watching the source (which must be local) and
+    /// After copying, keep watching the source, here or on the host, and
     /// copy again whenever it changes, until interrupted. With --delete,
     /// removals are carried over too.
     #[arg(short = 'w', long, conflicts_with = "dry_run")]
@@ -519,6 +519,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
         limit: a.net.limit,
         retries: a.retries,
         stall: Duration::from_secs(a.net.stall.max(5)),
+        watch: false,
     };
     if a.watch {
         return watching(&src, &dst, &opts, style, a.out.verbose)
@@ -539,7 +540,12 @@ async fn copy(a: CopyArgs) -> ExitCode {
 }
 
 /// `--watch`: copies, then again after each change to the source, until
-/// interrupted. A copy that fails is reported and watching carries on.
+/// interrupted. The source's end watches it, and the connections to a host
+/// stay open between copies. A copy that fails is reported and watching
+/// carries on; one that leaves no connection because the host could not be
+/// reached is tried again after a while. A signal, a cancelled pick,
+/// another run taking over, or an error that can never recover (a missing
+/// source, two hosts, a host that refuses this end for good) ends it.
 async fn watching(
     src: &Location,
     dst: &Location,
@@ -547,41 +553,113 @@ async fn watching(
     style: Style,
     verbose: bool,
 ) -> anyhow::Result<ExitCode> {
-    let Location::Local(path) = src else {
-        anyhow::bail!("--watch needs a local source");
-    };
-    let filter = filter::Filter::new(&proto::FilterSpec {
-        exclude: opts.exclude.clone(),
-    })?;
-    // Watching starts before the first copy, so a change made during it
-    // is not missed.
-    let mut watcher = watch::Watcher::new(std::path::Path::new(path), filter)?;
     let mut opts = opts.clone();
-    loop {
-        let ui = Ui::start(style, verbose);
+    opts.watch = true;
+    // Notes about a host's connection come between copies as well as
+    // during them: they go to whichever display is current.
+    let current: std::sync::Arc<std::sync::Mutex<sync::Reporter>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::new(|_| {})));
+    let report: sync::Reporter = {
+        let current = current.clone();
+        std::sync::Arc::new(move |r| {
+            let to = current.lock().unwrap().clone();
+            to(r)
+        })
+    };
+    // One signal handler for the whole watch: a signal that comes while a
+    // display is being cleared or a host told to stop is not lost.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let on_signal = {
+        let stop = stop.clone();
+        // Listening from now on, so that no signal falls between two waits.
+        let mut signals = Signals::new();
+        tokio::spawn(async move {
+            signals.recv().await;
+            stop.cancel();
+            // A second signal while the host is told to stop does not
+            // wait for it.
+            signals.recv().await;
+            eprintln!("leech: interrupted");
+            std::process::exit(i32::from(INTERRUPTED));
+        })
+    };
+    let verbs = ("send", "sent");
+    let mut link = None;
+    // Seconds to wait before trying again without a link.
+    let mut wait = 0u64;
+    let mut ui = Ui::start(style, verbose);
+    let code = loop {
+        *current.lock().unwrap() = ui.reporter();
         opts.chooser = ui.chooser();
         let result = tokio::select! {
-            r = sync::run(src, dst, &opts, ui.reporter()) => Some(r),
-            _ = stop_requested() => None,
+            r = sync::cycle(&mut link, src, dst, &opts, &report) => Some(r),
+            () = stop.cancelled() => None,
         };
         let shown = ui.finish().await;
         let Some(result) = result else {
-            return Ok(ExitCode::SUCCESS);
+            break ExitCode::SUCCESS;
         };
-        if let Err(e) = &result
-            && pick::cancelled(e)
-        {
-            return Ok(finish(result, style, &shown, ("send", "sent")));
+        // A failure that leaves no link is waited out only when it is about
+        // reaching the host; a copy that can never work ends the watch.
+        let fatal = result
+            .as_ref()
+            .is_err_and(|e| pick::cancelled(e) || remote::taken(e) || (link.is_none() && !sync::retryable(e)));
+        let code = finish(result, style, &shown, verbs);
+        if fatal || stop.is_cancelled() {
+            break code;
         }
-        let _ = finish(result, style, &shown, ("send", "sent"));
+        if link.is_none() {
+            // The host is away (restarting, say): a watch is meant to
+            // outlast that, so it tries again for as long as it is left
+            // running.
+            wait = (wait * 2).clamp(2, 60);
+            ui = Ui::start(style, verbose);
+            *current.lock().unwrap() = ui.reporter();
+            report(sync::Report::Note {
+                message: format!("trying again in {wait}s"),
+            });
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(wait)) => continue,
+                () = stop.cancelled() => {
+                    ui.finish().await;
+                    break ExitCode::SUCCESS;
+                }
+            }
+        }
+        wait = 0;
         if style == Style::Tty {
             eprintln!("watching {src} for changes (ctrl-c to stop)");
         }
-        tokio::select! {
-            r = watcher.changed() => r?,
-            _ = stop_requested() => return Ok(ExitCode::SUCCESS),
+        ui = Ui::start(style, verbose);
+        *current.lock().unwrap() = ui.reporter();
+        let Some(l) = link.as_mut() else { continue };
+        let woke = tokio::select! {
+            r = l.changed(&report) => Some(r),
+            () = stop.cancelled() => None,
+        };
+        match woke {
+            None => {
+                ui.finish().await;
+                break ExitCode::SUCCESS;
+            }
+            Some(Ok(())) => {}
+            Some(Err(e)) if remote::taken(&e) => {
+                let shown = ui.finish().await;
+                break finish(Err(e), style, &shown, verbs);
+            }
+            // The next copy connects again.
+            Some(Err(e)) => {
+                report(sync::Report::Warning {
+                    message: format!("{e:#}"),
+                });
+                sync::close(&mut link).await;
+            }
         }
-    }
+    };
+    *current.lock().unwrap() = std::sync::Arc::new(|_| {});
+    sync::close(&mut link).await;
+    on_signal.abort();
+    Ok(code)
 }
 
 /// Runs `share` or `get` with progress shown as `out` says, stopping it on
@@ -615,20 +693,47 @@ async fn public_command(
 /// leech stopped by a service manager or a closed terminal ends the way an
 /// interrupted one does, taking its ssh connections with it.
 async fn stop_requested() {
+    Signals::new().recv().await;
+}
+
+/// The signals that stop leech, listened for from the moment this is made
+/// for as many waits as it is used for.
+struct Signals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+    unix: Option<[tokio::signal::unix::Signal; 3]>,
+}
+
+impl Signals {
+    fn new() -> Signals {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let all = || -> std::io::Result<_> {
+                Ok([
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::hangup())?,
+                ])
+            };
+            Signals { unix: all().ok() }
+        }
+        #[cfg(not(unix))]
+        Signals {}
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        if let Some([int, term, hup]) = self.unix.as_mut() {
             tokio::select! {
-                r = tokio::signal::ctrl_c() => if r.is_err() { std::future::pending::<()>().await },
+                _ = int.recv() => {}
                 _ = term.recv() => {}
                 _ = hup.recv() => {}
             }
             return;
         }
-    }
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 

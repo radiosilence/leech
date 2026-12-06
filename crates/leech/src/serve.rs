@@ -412,8 +412,13 @@ mod session {
                 {
                     let mut replies = d.replies.lock().unwrap();
                     replies.insert(msg.id, Some(reply.clone()));
+                    // The oldest answered go; one still running (a
+                    // `changed` waiting for a change) stays.
                     while replies.len() > KEPT_REPLIES {
-                        replies.pop_first();
+                        let Some(old) = replies.iter().find(|(_, r)| r.is_some()).map(|(id, _)| *id) else {
+                            break;
+                        };
+                        replies.remove(&old);
                     }
                 }
                 d.send(reply);

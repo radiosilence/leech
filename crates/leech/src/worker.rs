@@ -16,7 +16,10 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::filter::Filter;
-use crate::proto::{ApplyReply, Entry, Event, HelloReply, ListEntry, ManifestReply, Op, PROTOCOL, Request, StatReply};
+use crate::proto::{
+    ApplyReply, Changes, Entry, Event, FilterSpec, HelloReply, ListEntry, ManifestReply, Op, PROTOCOL, Request,
+    StatReply,
+};
 use crate::recv::{self, Receiving};
 use crate::send::{self, Prepared, Sending};
 
@@ -24,6 +27,31 @@ pub struct Worker {
     identity: Identity,
     events: mpsc::UnboundedSender<Event>,
     state: Mutex<State>,
+    /// The source `watch` watches. Kept through `stop`, which ends a copy
+    /// but not the watch between copies.
+    watching: std::sync::Mutex<Option<Watching>>,
+}
+
+/// A source being watched, its watcher running on a task of its own so
+/// that changes are counted whether or not anyone is asking.
+struct Watching {
+    seen: tokio::sync::watch::Receiver<Seen>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    count: u64,
+    /// Why the watch fell back to rescanning, and at which count.
+    notice: Option<(u64, String)>,
+    /// Why the watch ended.
+    stopped: Option<String>,
 }
 
 #[derive(Default)]
@@ -74,6 +102,7 @@ impl Worker {
             identity: Identity::generate().context("making a TLS certificate")?,
             events,
             state: Mutex::new(State::default()),
+            watching: std::sync::Mutex::new(None),
         })
     }
 
@@ -157,6 +186,23 @@ impl Worker {
                 let path = expand(&path);
                 reply(tokio::task::spawn_blocking(move || list(&path)).await??)
             }
+            Request::Watch { path, filter } => self.watch(&path, &filter).await,
+            Request::Changed { after, now } => {
+                let seen = self.watching.lock().unwrap().as_ref().map(|w| w.seen.clone());
+                let mut seen = seen.context(crate::proto::NOT_WATCHING)?;
+                let now = seen
+                    .wait_for(|s| now || s.count > after || s.stopped.is_some())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("watching for changes stopped"))?
+                    .clone();
+                if let Some(why) = now.stopped {
+                    anyhow::bail!(why);
+                }
+                reply(Changes {
+                    count: now.count,
+                    notice: now.notice.filter(|(at, _)| *at > after).map(|(_, n)| n),
+                })
+            }
         }
     }
 
@@ -173,6 +219,36 @@ impl Worker {
         if let Some(r) = st.receiving.take() {
             r.stop();
         }
+    }
+
+    async fn watch(&self, path: &str, filter: &FilterSpec) -> anyhow::Result<Value> {
+        let filter = Filter::new(filter)?;
+        let path = expand(path);
+        let mut w = tokio::task::spawn_blocking(move || crate::watch::Watcher::new(&path, filter)).await??;
+        let notice = w.notice();
+        let (tx, seen) = tokio::sync::watch::channel(Seen::default());
+        let task = tokio::spawn(async move {
+            loop {
+                match w.changed().await {
+                    Ok(()) => {
+                        let notice = w.notice();
+                        tx.send_modify(|s| {
+                            s.count += 1;
+                            if let Some(n) = notice {
+                                s.notice = Some((s.count, n));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        tx.send_modify(|s| s.stopped = Some(format!("{e:#}")));
+                        break;
+                    }
+                }
+            }
+        })
+        .abort_handle();
+        *self.watching.lock().unwrap() = Some(Watching { seen, task });
+        reply(Changes { count: 0, notice })
     }
 
     async fn build(&self, root: &str, files: Vec<RelPath>) -> anyhow::Result<Value> {
