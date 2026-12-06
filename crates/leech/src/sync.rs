@@ -1546,6 +1546,7 @@ mod tests {
     use crate::proto::FileProgress;
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)]
     fn batches_start_small_and_double_to_a_ceiling() {
         let files = |sizes: &[u64]| -> Vec<Entry> {
             sizes
