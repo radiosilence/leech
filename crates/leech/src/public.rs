@@ -431,11 +431,8 @@ async fn picked(
     };
     let items: Vec<Item> = recv::received_files(info)
         .zip(&files)
-        .filter(|(_, rf)| pick.matches(&inner(rf)))
-        .map(|(f, rf)| Item {
-            path: inner(rf).as_str().to_string(),
-            size: info.files[f].length,
-        })
+        .filter(|(_, rf)| pick.offers(&inner(rf)))
+        .map(|(f, rf)| pick.item(&inner(rf), info.files[f].length))
         .collect();
     let chosen = pick.choose(items, chooser).await?;
     Ok(files
