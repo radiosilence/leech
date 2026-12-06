@@ -6,7 +6,7 @@ name: CI
 #
 # A push to main that changes the version releases it, once `Checks` has
 # passed: binaries for Linux (static, musl) and macOS on both architectures,
-# attached to a GitHub release, which is what `mise use github:…` and leech's
+# attached to a GitHub release, which is what `mise use github:…` and mza's
 # own install on a host fetch. Windows is built too, but its failure never
 # holds anything up. A release pull request builds them all without
 # publishing, and a manual run releases whatever version is not out yet,
@@ -166,23 +166,23 @@ jobs:
           key: ${{ matrix.target }}
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - run: cargo build --release --locked -p leech --target ${{ matrix.target }}
+      - run: cargo build --release --locked -p muzamana --target ${{ matrix.target }}
       # Tarred, because an artifact does not keep the executable bit.
       - name: Package
         shell: bash
         run: |
           dir=target/${{ matrix.target }}/release
-          if [ -f "$dir/leech.exe" ]; then
-            "$dir/leech.exe" --version
-            (cd "$dir" && 7z a "$GITHUB_WORKSPACE/leech-${{ matrix.name }}.zip" leech.exe)
+          if [ -f "$dir/mza.exe" ]; then
+            "$dir/mza.exe" --version
+            (cd "$dir" && 7z a "$GITHUB_WORKSPACE/mza-${{ matrix.name }}.zip" mza.exe)
           else
-            [ "${{ matrix.name }}" = darwin-x86_64 ] || "$dir/leech" --version
-            tar -czvf "leech-${{ matrix.name }}.tar.gz" -C "$dir" leech
+            [ "${{ matrix.name }}" = darwin-x86_64 ] || "$dir/mza" --version
+            tar -czvf "mza-${{ matrix.name }}.tar.gz" -C "$dir" mza
           fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: leech-${{ matrix.name }}
-          path: leech-${{ matrix.name }}.*
+          name: mza-${{ matrix.name }}
+          path: mza-${{ matrix.name }}.*
           retention-days: 30
 
   checks:
@@ -202,7 +202,7 @@ jobs:
             exit 1
           fi
 
-  # Last, since a release is what mise and leech's own host installs read.
+  # Last, since a release is what mise and mza's own host installs read.
   # The action creates the tag through the API, on the commit that was built.
   # A re-run finds the release and fills in what is missing.
   publish:
@@ -221,13 +221,13 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: leech-*
+          pattern: mza-*
           path: artifacts
           merge-multiple: true
       - name: Release notes
         run: |
           for a in linux-x86_64 linux-aarch64 darwin-aarch64 darwin-x86_64; do
-            [ -f "artifacts/leech-$a.tar.gz" ] || { echo "::error::leech-$a.tar.gz is missing"; exit 1; }
+            [ -f "artifacts/mza-$a.tar.gz" ] || { echo "::error::mza-$a.tar.gz is missing"; exit 1; }
           done
           awk -v h="## $VERSION" '$0==h{f=1;next} f&&/^## /{exit} f' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           if ! grep -q . "$RUNNER_TEMP/notes.md"; then
@@ -241,4 +241,4 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: v${{ env.VERSION }}
           body_path: ${{ runner.temp }}/notes.md
-          files: artifacts/leech-*
+          files: artifacts/mza-*

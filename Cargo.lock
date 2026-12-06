@@ -745,79 +745,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
-name = "leech"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "base64",
- "clap",
- "clap_complete",
- "crossterm",
- "flate2",
- "futures-util",
- "globset",
- "leech-backend",
- "leech-engine",
- "leech-torrent",
- "libc",
- "mimalloc",
- "notify",
- "rand",
- "serde",
- "serde_json",
- "sha2",
- "shell-words",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing-subscriber",
- "unicode-width",
-]
-
-[[package]]
-name = "leech-backend"
-version = "0.1.1"
-dependencies = [
- "serde",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "leech-engine"
-version = "0.1.1"
-dependencies = [
- "base64",
- "bytes",
- "futures-util",
- "leech-backend",
- "leech-torrent",
- "mainline",
- "rand",
- "rcgen",
- "rustls",
- "sha1",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "leech-torrent"
-version = "0.1.1"
-dependencies = [
- "sha1",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -937,6 +864,79 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "muzamana"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "clap_complete",
+ "crossterm",
+ "flate2",
+ "futures-util",
+ "globset",
+ "libc",
+ "mimalloc",
+ "muzamana-backend",
+ "muzamana-engine",
+ "muzamana-torrent",
+ "notify",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shell-words",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+ "unicode-width",
+]
+
+[[package]]
+name = "muzamana-backend"
+version = "0.1.1"
+dependencies = [
+ "serde",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "muzamana-engine"
+version = "0.1.1"
+dependencies = [
+ "base64",
+ "bytes",
+ "futures-util",
+ "mainline",
+ "muzamana-backend",
+ "muzamana-torrent",
+ "rand",
+ "rcgen",
+ "rustls",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "muzamana-torrent"
+version = "0.1.1"
+dependencies = [
+ "sha1",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

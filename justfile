@@ -1,4 +1,4 @@
-# leech — file transfer over BitTorrent, negotiated over SSH
+# mza — file transfer over BitTorrent, negotiated over SSH
 
 # What CI checks: format, lint with warnings as errors, tests.
 check:
@@ -16,7 +16,7 @@ hooks:
 
 # Install the binary into ~/.cargo/bin
 install:
-    cargo install --locked --path crates/leech
+    cargo install --locked --path crates/muzamana
 
 # Write CHANGELOG.md from the fragments in changelog.d/. `--stdout` prints it instead.
 changelog *args:

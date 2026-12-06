@@ -1,0 +1,29 @@
+[package]
+name = "muzamana-engine"
+description = "The BitTorrent engine behind mza: peer wire, transports, piece picking and the DHT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+muzamana-backend.workspace = true
+muzamana-torrent.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+mainline = "8.0.1"
+rand.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
