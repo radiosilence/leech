@@ -1,5 +1,6 @@
-//! The `--pick` checklist on a terminal: every match listed with its size,
-//! all ticked, to untick what is not wanted before confirming.
+//! The `--pick` checklist on a terminal: every file offered listed with its
+//! size, ticked or not as [`Item::ticked`] says, to change before
+//! confirming.
 //!
 //! [`Checklist`] holds the state and draws its lines; [`run`] drives it on
 //! the terminal's alternate screen.
@@ -297,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn everything_starts_ticked() {
+    fn items_start_as_ticked_as_given() {
         let mut l = list(3);
         assert_eq!(l.picked(), (3, 3000));
         assert_eq!(l.press(Key::Confirm, 10), Some(Done::Confirmed(vec![true; 3])));

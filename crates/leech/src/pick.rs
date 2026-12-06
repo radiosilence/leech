@@ -96,6 +96,11 @@ impl Pick {
         false
     }
 
+    /// Whether no pattern was given: everything is offered, unticked.
+    pub fn bare(&self) -> bool {
+        self.filter.is_none()
+    }
+
     /// Whether the file `path` is offered in the checklist.
     pub fn offers(&self, path: &RelPath) -> bool {
         self.filter.is_none() || self.matches(path)

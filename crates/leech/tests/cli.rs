@@ -261,6 +261,26 @@ fn a_checklist_ends_when_its_terminal_hangs_up() {
 }
 
 #[test]
+fn a_bare_pick_without_a_terminal_is_refused_before_connecting() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("remote-home");
+    fs::create_dir(&home).unwrap();
+    let src = t.path().join("src");
+    tree(&src);
+    let o = leech(&home)
+        .arg(format!("{}/", src.display()))
+        .arg("box:picked")
+        .arg("--pick")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("needs a terminal"), "{}", stderr(&o));
+    // Refused before the host was reached: nothing was made there.
+    assert!(!home.join("picked").exists());
+}
+
+#[test]
 fn pick_copies_only_the_matches() {
     let t = tempfile::tempdir().unwrap();
     let home = t.path().join("remote-home");

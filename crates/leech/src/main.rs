@@ -92,9 +92,9 @@ struct CopyArgs {
     exclude: Vec<String>,
     /// Copy only the files chosen from a list on a terminal. With PATTERN
     /// (rsync style, as --exclude; may be repeated) the matches are listed,
-    /// all ticked, and without a terminal all are taken. Without one, every
-    /// file is listed and none is ticked; put a bare --pick last. With
-    /// --delete, nothing outside the pick is deleted.
+    /// all ticked, and without a terminal all are taken. Without a PATTERN,
+    /// every file is listed and none is ticked; put a bare --pick last.
+    /// With --delete, nothing outside the pick is deleted.
     #[arg(long, value_name = "PATTERN", num_args = 0..=1, default_missing_value = "")]
     pick: Vec<String>,
     /// After copying, keep watching the source, here or on the host, and
@@ -268,8 +268,8 @@ enum Cmd {
         /// Fetch only the files chosen from a list on a terminal. With
         /// PATTERN (rsync style; may be repeated), matched below the
         /// torrent's top directory, the matches are listed, all ticked, and
-        /// without a terminal all are taken. Without one, every file is
-        /// listed and none is ticked; put a bare --pick last.
+        /// without a terminal all are taken. Without a PATTERN, every file
+        /// is listed and none is ticked; put a bare --pick last.
         #[arg(long, value_name = "PATTERN", num_args = 0..=1, default_missing_value = "")]
         pick: Vec<String>,
         /// Connect to peers through a proxy: socks5://host:port or
@@ -441,7 +441,7 @@ async fn run(cli: Cli) -> ExitCode {
             swarm,
             out,
         }) => {
-            let pick = match picking(&pick) {
+            let pick = match picking(&pick, Style::pick(out.json, out.quiet)) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("leech: {e:#}");
@@ -470,12 +470,18 @@ async fn run(cli: Cli) -> ExitCode {
     })
 }
 
-/// `--pick`'s patterns, if any were given.
-fn picking(patterns: &[String]) -> anyhow::Result<Option<std::sync::Arc<pick::Pick>>> {
+/// `--pick`'s patterns, if any were given. A bare `--pick` is refused
+/// before anything starts where no checklist can be shown in `style`.
+fn picking(patterns: &[String], style: Style) -> anyhow::Result<Option<std::sync::Arc<pick::Pick>>> {
     if patterns.is_empty() {
         return Ok(None);
     }
-    Ok(Some(std::sync::Arc::new(pick::Pick::new(patterns)?)))
+    let pick = pick::Pick::new(patterns)?;
+    anyhow::ensure!(
+        !pick.bare() || ui::can_choose(style),
+        "--pick without a pattern needs a terminal to choose on"
+    );
+    Ok(Some(std::sync::Arc::new(pick)))
 }
 
 fn rsh_argv(rsh: &str) -> anyhow::Result<Vec<String>> {
@@ -498,7 +504,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
-    let pick = match picking(&a.pick) {
+    let pick = match picking(&a.pick, style) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
