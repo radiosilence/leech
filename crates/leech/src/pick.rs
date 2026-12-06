@@ -240,7 +240,9 @@ mod tests {
         assert!(!p.matches(&rel("tv/extras/b.txt")));
         assert!(p.matches(&rel("x/docs/a.pdf")));
         assert!(!p.matches(&rel("docs/a.txt")));
-        assert!(Pick::new(&["".into()]).is_err());
+        // An empty pattern, as a bare --pick gives, is no pattern.
+        let bare = Pick::new(&["".into()]).unwrap();
+        assert!(!bare.matches(&rel("a.mkv")) && bare.offers(&rel("a.mkv")));
     }
 
     #[test]
