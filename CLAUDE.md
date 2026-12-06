@@ -1,13 +1,13 @@
-# leech
+# muzamana
 
-File transfer over BitTorrent, negotiated over SSH. `leech` copies a path to or from a host the way rsync does, but SSH only starts `leech serve` on the far end and carries a short JSON control exchange; the data moves as a private torrent over several TCP connections, optionally in pinned TLS. `leech share` and `leech get` use the same engine for public torrents, with the DHT and magnet links.
+File transfer over BitTorrent, negotiated over SSH. The `mza` command copies a path to or from a host the way rsync does, but SSH only starts `mza serve` on the far end and carries a short JSON control exchange; the data moves as a private torrent over several TCP connections, optionally in pinned TLS. `mza share` and `mza get` use the same engine for public torrents, with the DHT and magnet links.
 
 ## Layout
 
-- `crates/leech-torrent`: bencode, info dictionaries, magnet links, parallel piece hashing. No I/O beyond what it is handed.
-- `crates/leech-backend`: the `Backend` trait (where files live) and the local file system. Remote kinds of storage are further backends.
-- `crates/leech-engine`: the BitTorrent engine. Peer wire (BEP 3, 6, 9, 10), the piece picker, transports (direct, SOCKS5, HTTP CONNECT, a command's stdio), pinned TLS, the DHT.
-- `crates/leech`: the binary. Sync planning, the SSH bootstrap and control protocol, progress output, completions and the MCP server.
+- `crates/muzamana-torrent`: bencode, info dictionaries, magnet links, parallel piece hashing. No I/O beyond what it is handed.
+- `crates/muzamana-backend`: the `Backend` trait (where files live) and the local file system. Remote kinds of storage are further backends.
+- `crates/muzamana-engine`: the BitTorrent engine. Peer wire (BEP 3, 6, 9, 10), the piece picker, transports (direct, SOCKS5, HTTP CONNECT, a command's stdio), pinned TLS, the DHT.
+- `crates/muzamana`: the binary. Sync planning, the SSH bootstrap and control protocol, progress output, completions and the MCP server.
 
 ## Git
 

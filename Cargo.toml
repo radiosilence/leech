@@ -6,13 +6,13 @@ members = ["crates/*"]
 version = "0.1.1"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/radiosilence/leech"
+repository = "https://github.com/radiosilence/muzamana"
 rust-version = "1.99"
 
 [workspace.dependencies]
-leech-backend = { path = "crates/leech-backend" }
-leech-engine = { path = "crates/leech-engine" }
-leech-torrent = { path = "crates/leech-torrent" }
+muzamana-backend = { path = "crates/muzamana-backend" }
+muzamana-engine = { path = "crates/muzamana-engine" }
+muzamana-torrent = { path = "crates/muzamana-torrent" }
 
 anyhow = "1.0.105"
 base64 = "0.23"
