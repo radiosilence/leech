@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+### Changed
+
+- **leech is now muzamana, and the command is `mza`.** The crates are `muzamana`, `muzamana-engine`, `muzamana-backend` and `muzamana-torrent`; the repository moves to `radiosilence/muzamana`. Environment variables start `MZA_` instead of `LEECH_`, `--remote-leech` is `--remote-mza`, part files end `.mza.part` and a picked `get` keeps `.mza-pick` and `.mza-edges` files, and the hash cache is `~/.cache/mza` (an existing `~/.cache/leech` is moved there on first use, so nothing is hashed again). A transfer left half-done under `leech` is not resumed by `mza`, and hosts are given the matching `mza` as with any version change.
+
+### Internal
+
+- **The README names the completion file `_mza`.** It still said `_leech`, which zsh would not load for the renamed command.
+- **The README and crate description open with what the design is for.** Resilience over poor connections, which the rest of the README already explained, is now the first thing said.
+
 ## 0.1.1
 
 ### Fixed
