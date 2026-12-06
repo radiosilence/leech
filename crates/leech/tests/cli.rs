@@ -449,6 +449,34 @@ fn a_watch_copies_again_after_reconnecting() {
 }
 
 #[test]
+fn a_watch_outlasts_a_host_that_is_away() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let (src, dst) = (home.join("src"), home.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), "one").unwrap();
+    let down = home.join("down");
+    fs::write(&down, "").unwrap();
+    // No retries: each pass gives up on the host at once, and the watch
+    // itself tries again.
+    let mut w = Watching::start(
+        leech(home)
+            .env("FAKE_SSH_DOWN", &down)
+            .args(["--json", "--watch", "--retries", "0"])
+            .arg("away:src/")
+            .arg(&dst),
+        home,
+    );
+    eventually("a failed pass", || w.said().contains("Connection refused"));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(w.child.0.try_wait().unwrap().is_none(), "the watch ended: {}", w.said());
+    fs::remove_file(&down).unwrap();
+    eventually("the copy once the host is back", || dst.join("a.txt").exists());
+    fs::write(src.join("b.txt"), "two").unwrap();
+    eventually("a change after that", || dst.join("b.txt").exists());
+}
+
+#[test]
 fn a_host_that_cannot_watch_rescans() {
     let t = tempfile::tempdir().unwrap();
     let home = t.path();

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -344,6 +344,7 @@ impl Ssh {
             child,
             next: AtomicU64::new(1),
             session,
+            stop_owed: AtomicBool::new(false),
         })
     }
 }
@@ -597,6 +598,8 @@ pub struct Remote {
     child: Arc<Mutex<Option<Child>>>,
     next: AtomicU64,
     session: Option<String>,
+    /// The last `stop` was given up on before the host answered it.
+    stop_owed: AtomicBool,
 }
 
 impl Remote {
@@ -722,9 +725,23 @@ impl Endpoint {
         match self {
             Endpoint::Local(w) => w.stop().await,
             Endpoint::Remote(r) => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), r.call(Request::Stop)).await;
+                let stopped = tokio::time::timeout(Duration::from_secs(5), r.call(Request::Stop)).await;
+                r.stop_owed.store(!matches!(stopped, Ok(Ok(_))), Ordering::Relaxed);
             }
         }
+    }
+
+    /// Makes a stop that was given up on, waiting for the host to be
+    /// reachable if need be: a call given up on is not sent again after
+    /// reconnecting, and the next copy reuses the host's worker.
+    pub async fn settle(&self) -> anyhow::Result<()> {
+        if let Endpoint::Remote(r) = self
+            && r.stop_owed.load(Ordering::Relaxed)
+        {
+            r.call(Request::Stop).await?;
+            r.stop_owed.store(false, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Stops any transfer and, for a host, closes the connection.

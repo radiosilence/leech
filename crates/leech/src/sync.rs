@@ -363,7 +363,9 @@ impl Link {
             open(dst, Side::Dst, opts, &events, report)
         )?;
         Ok(Link {
-            reconnects: s.reconnects().or_else(|| d.reconnects()),
+            // A reconnection to the destination leaves nothing unknown
+            // about the source.
+            reconnects: s.reconnects(),
             s: Arc::new(s),
             d: Arc::new(d),
             events: rx,
@@ -673,6 +675,9 @@ async fn once(
     tunnel: &mut bool,
     tally: &Arc<Mutex<Tally>>,
 ) -> anyhow::Result<Outcome> {
+    // A stop the last copy gave up on is made before anything else, so
+    // nothing of that copy is still being sent or received.
+    tokio::try_join!(link.s.settle(), link.d.settle())?;
     // Left over from the last copy.
     while link.events.try_recv().is_ok() {}
     // A reconnection from here on is ridden through by this copy or

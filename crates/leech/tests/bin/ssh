@@ -7,6 +7,7 @@ $FAKE_SSH_HOME and a PATH without leech on it.
   ssh -W host:port host           relays stdio to host:port
 
 FAKE_SSH_HANG_ONCE names a file: while it exists, the next command hangs.
+FAKE_SSH_DOWN names a file: while it exists, connections are refused.
 """
 
 import os
@@ -32,7 +33,8 @@ while i < len(args):
         rest.append(a)
         i += 1
 
-if os.environ.get("FAKE_SSH_FAIL"):
+down = os.environ.get("FAKE_SSH_DOWN")
+if os.environ.get("FAKE_SSH_FAIL") or (down and os.path.exists(down)):
     sys.stderr.write("ssh: connect to host fake port 22: Connection refused\n")
     sys.exit(255)
 

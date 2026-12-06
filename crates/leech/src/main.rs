@@ -542,7 +542,9 @@ async fn copy(a: CopyArgs) -> ExitCode {
 /// `--watch`: copies, then again after each change to the source, until
 /// interrupted. The source's end watches it, and the connections to a host
 /// stay open between copies. A copy that fails is reported and watching
-/// carries on, for as long as the host can be reached.
+/// carries on; one that leaves no connection to watch over is tried again
+/// after a while. Only a signal, a cancelled pick or another run taking
+/// over ends it.
 async fn watching(
     src: &Location,
     dst: &Location,
@@ -563,25 +565,56 @@ async fn watching(
             to(r)
         })
     };
+    // One signal handler for the whole watch: a signal that comes while a
+    // display is being cleared or a host told to stop is not lost.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let on_signal = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            stop_requested().await;
+            stop.cancel();
+        })
+    };
+    let verbs = ("send", "sent");
     let mut link = None;
+    // Seconds to wait before trying again without a link.
+    let mut wait = 0u64;
     let mut ui = Ui::start(style, verbose);
     let code = loop {
         *current.lock().unwrap() = ui.reporter();
         opts.chooser = ui.chooser();
         let result = tokio::select! {
             r = sync::cycle(&mut link, src, dst, &opts, &report) => Some(r),
-            _ = stop_requested() => None,
+            () = stop.cancelled() => None,
         };
         let shown = ui.finish().await;
         let Some(result) = result else {
             break ExitCode::SUCCESS;
         };
         let fatal = result.as_ref().is_err_and(|e| pick::cancelled(e) || remote::taken(e));
-        let code = finish(result, style, &shown, ("send", "sent"));
-        // Without a link there is nothing to watch with.
-        if fatal || link.is_none() {
+        let code = finish(result, style, &shown, verbs);
+        if fatal || stop.is_cancelled() {
             break code;
         }
+        if link.is_none() {
+            // The host is away (restarting, say) or the source cannot be
+            // watched yet: a watch is meant to outlast that, so it tries
+            // again for as long as it is left running.
+            wait = (wait * 2).clamp(2, 60);
+            ui = Ui::start(style, verbose);
+            *current.lock().unwrap() = ui.reporter();
+            report(sync::Report::Note {
+                message: format!("trying again in {wait}s"),
+            });
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(wait)) => continue,
+                () = stop.cancelled() => {
+                    ui.finish().await;
+                    break ExitCode::SUCCESS;
+                }
+            }
+        }
+        wait = 0;
         if style == Style::Tty {
             eprintln!("watching {src} for changes (ctrl-c to stop)");
         }
@@ -590,7 +623,7 @@ async fn watching(
         let Some(l) = link.as_mut() else { continue };
         let woke = tokio::select! {
             r = l.changed(&report) => Some(r),
-            _ = stop_requested() => None,
+            () = stop.cancelled() => None,
         };
         match woke {
             None => {
@@ -599,9 +632,8 @@ async fn watching(
             }
             Some(Ok(())) => {}
             Some(Err(e)) if remote::taken(&e) => {
-                ui.finish().await;
-                eprintln!("leech: {e:#}");
-                break ExitCode::FAILURE;
+                let shown = ui.finish().await;
+                break finish(Err(e), style, &shown, verbs);
             }
             // The next copy connects again.
             Some(Err(e)) => {
@@ -614,6 +646,7 @@ async fn watching(
     };
     *current.lock().unwrap() = std::sync::Arc::new(|_| {});
     sync::close(&mut link).await;
+    on_signal.abort();
     Ok(code)
 }
 
