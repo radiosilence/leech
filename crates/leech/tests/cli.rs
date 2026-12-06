@@ -184,6 +184,64 @@ fn files(root: &Path) -> Vec<String> {
     out
 }
 
+/// A checklist whose terminal hangs up (a closed window, a dropped ssh
+/// session) ends the copy instead of waiting on a terminal that is gone.
+#[test]
+fn a_checklist_ends_when_its_terminal_hangs_up() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::time::{Duration, Instant};
+
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    tree(&src);
+    let (mut main, side) = {
+        let (mut m, mut s) = (0, 0);
+        // SAFETY: two out-parameters for the descriptors, the rest left to
+        // the defaults.
+        let r = unsafe {
+            libc::openpty(
+                &mut m,
+                &mut s,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(r, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: openpty returned both as new descriptors owned here.
+        unsafe { (fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
+    };
+    let mut child = leech(t.path())
+        .args(["--pick", "*.bin"])
+        .arg(format!("{}/", src.display()))
+        .arg(t.path().join("dst"))
+        .stdin(side.try_clone().unwrap())
+        .stdout(side.try_clone().unwrap())
+        .stderr(side)
+        .spawn()
+        .unwrap();
+
+    let mut shown = Vec::new();
+    let mut buf = [0; 4096];
+    while !String::from_utf8_lossy(&shown).contains("pick files") {
+        let n = main.read(&mut buf).unwrap();
+        assert!(n > 0, "the terminal closed before the checklist showed");
+        shown.extend_from_slice(&buf[..n]);
+    }
+    drop(main);
+
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            panic!("leech kept running after its terminal hung up");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!t.path().join("dst/big.bin").exists());
+}
+
 #[test]
 fn pick_copies_only_the_matches() {
     let t = tempfile::tempdir().unwrap();

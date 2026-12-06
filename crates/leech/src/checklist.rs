@@ -208,9 +208,14 @@ pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>>
         };
         let (width, height) = ((w as usize).max(20), (h as usize).max(4));
         list.draw(&mut err, width, height)?;
-        while !event::poll(Duration::from_millis(100))? {
+        loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(None);
+            }
+            match input(Duration::from_millis(100))? {
+                Input::Ready => break,
+                Input::Gone => return Ok(None),
+                Input::None => {}
             }
         }
         let Event::Key(k) = event::read()? else {
@@ -225,6 +230,54 @@ pub fn run(items: Vec<Item>, stop: &AtomicBool) -> io::Result<Option<Vec<bool>>>
             None => {}
         }
     }
+}
+
+enum Input {
+    Ready,
+    None,
+    /// The terminal hung up: closed, or its session ended.
+    Gone,
+}
+
+/// Waits up to `timeout` for a key. A terminal that has hung up is told
+/// apart here rather than left to crossterm, whose reader retries a read
+/// that keeps failing on such a terminal for ever.
+#[cfg(unix)]
+fn input(timeout: Duration) -> io::Result<Input> {
+    let mut fd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: one valid pollfd, and its count.
+    if unsafe { libc::poll(&mut fd, 1, ms) } < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::Interrupted {
+            Ok(Input::None)
+        } else {
+            Err(e)
+        };
+    }
+    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Ok(Input::Gone);
+    }
+    // Keys crossterm has read but not yet handed out leave nothing on the
+    // terminal to wake the poll above.
+    if fd.revents & libc::POLLIN != 0 || event::poll(Duration::ZERO)? {
+        Ok(Input::Ready)
+    } else {
+        Ok(Input::None)
+    }
+}
+
+#[cfg(not(unix))]
+fn input(timeout: Duration) -> io::Result<Input> {
+    Ok(if event::poll(timeout)? {
+        Input::Ready
+    } else {
+        Input::None
+    })
 }
 
 #[cfg(test)]

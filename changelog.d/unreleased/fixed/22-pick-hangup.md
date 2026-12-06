@@ -1,0 +1,1 @@
+- **`--pick` ends when its terminal goes away.** A checklist whose terminal hung up, such as a closed window or a dropped ssh session, kept a core busy and ignored SIGTERM, because the terminal library retries a failing read for ever. The checklist now notices the hangup and cancels the copy.
