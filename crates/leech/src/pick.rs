@@ -1,11 +1,15 @@
-//! `--pick`: narrowing a source to the files matching patterns, chosen from
-//! a checklist on a terminal.
+//! `--pick`: narrowing a source to the files chosen from a checklist on a
+//! terminal.
 //!
-//! Patterns are read as `--exclude` reads them. A file is a match when a
-//! pattern matches it or one of the directories it is in, so `Season 2/`
-//! takes everything below that directory. The choice is made once per run:
-//! an attempt started again, or a copy repeated by `--watch`, keeps what was
-//! unticked and takes new matches without asking.
+//! With patterns, the matches are offered, all ticked. Patterns are read as
+//! `--exclude` reads them. A file is a match when a pattern matches it or one
+//! of the directories it is in, so `Season 2/` takes everything below that
+//! directory. Without a pattern, every file is offered and none is ticked.
+//!
+//! The choice is made once per run: an attempt started again, or a copy
+//! repeated by `--watch`, keeps what was chosen and takes new matches
+//! without asking. Without a pattern there are no new matches, so new files
+//! are left out.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -21,6 +25,8 @@ use crate::proto::Entry;
 pub struct Item {
     pub path: String,
     pub size: u64,
+    /// Whether it starts ticked: it matches a pattern.
+    pub ticked: bool,
 }
 
 /// The user cancelled the checklist, or unticked everything.
@@ -48,27 +54,41 @@ impl std::fmt::Debug for Chooser {
 
 #[derive(Debug)]
 pub struct Pick {
-    filter: Filter,
-    /// Matches left out, once the choice has been made.
-    unticked: Mutex<Option<HashSet<String>>>,
+    /// `None` when no pattern was given: every file is offered, unticked.
+    filter: Option<Filter>,
+    choice: Mutex<Option<Choice>>,
+}
+
+/// What the user chose, kept for the rest of the run.
+#[derive(Debug)]
+struct Choice {
+    ticked: HashSet<String>,
+    unticked: HashSet<String>,
 }
 
 impl Pick {
+    /// A pick by `patterns`; empty ones (a bare `--pick`) stand for none.
     pub fn new(patterns: &[String]) -> anyhow::Result<Pick> {
+        let patterns: Vec<String> = patterns.iter().filter(|p| !p.is_empty()).cloned().collect();
         Ok(Pick {
-            filter: Filter::patterns(patterns, "pick")?,
-            unticked: Mutex::new(None),
+            filter: (!patterns.is_empty())
+                .then(|| Filter::patterns(&patterns, "pick"))
+                .transpose()?,
+            choice: Mutex::new(None),
         })
     }
 
     /// Whether a pattern matches the file `path` or a directory it is in.
     pub fn matches(&self, path: &RelPath) -> bool {
-        if self.filter.matches(path, Kind::File) {
+        let Some(filter) = &self.filter else {
+            return false;
+        };
+        if filter.matches(path, Kind::File) {
             return true;
         }
         let mut at = path.parent();
         while let Some(dir) = at.filter(|d| !d.is_root()) {
-            if self.filter.matches(&dir, Kind::Dir) {
+            if filter.matches(&dir, Kind::Dir) {
                 return true;
             }
             at = dir.parent();
@@ -76,49 +96,75 @@ impl Pick {
         false
     }
 
-    /// Whether `path` was a match the user unticked.
-    pub fn unticked(&self, path: &str) -> bool {
-        self.unticked.lock().unwrap().as_ref().is_some_and(|u| u.contains(path))
+    /// Whether the file `path` is offered in the checklist.
+    pub fn offers(&self, path: &RelPath) -> bool {
+        self.filter.is_none() || self.matches(path)
     }
 
-    /// The paths of `items` (the matches) to take: those ticked in the
-    /// checklist `chooser` shows, every one without a chooser, or, once
-    /// chosen, all but those unticked then. Once chosen, no match at all is
+    /// The checklist's entry for the file `path`.
+    pub fn item(&self, path: &RelPath, size: u64) -> Item {
+        Item {
+            path: path.as_str().to_string(),
+            size,
+            ticked: self.matches(path),
+        }
+    }
+
+    /// Whether `path` is taken: ticked when the choice was made, or, for a
+    /// file not offered then, a match.
+    pub fn taken(&self, path: &RelPath) -> bool {
+        match self.choice.lock().unwrap().as_ref() {
+            Some(c) => c.ticked.contains(path.as_str()) || (self.matches(path) && !c.unticked.contains(path.as_str())),
+            None => self.matches(path),
+        }
+    }
+
+    /// The paths of `items` (those offered) to take: those ticked in the
+    /// checklist `chooser` shows, the matches without a chooser, or, once
+    /// chosen, those [`Pick::taken`] allows. Once chosen, nothing to take is
     /// an empty choice rather than an error, so that `--watch --delete`
     /// carries the last match's removal over.
     pub async fn choose(&self, items: Vec<Item>, chooser: Option<&Chooser>) -> anyhow::Result<HashSet<String>> {
-        if let Some(unticked) = self.unticked.lock().unwrap().as_ref() {
+        if self.choice.lock().unwrap().is_some() {
             return Ok(items
                 .into_iter()
                 .map(|i| i.path)
-                .filter(|p| !unticked.contains(p))
+                .filter(|p| RelPath::new(p).is_ok_and(|p| self.taken(&p)))
                 .collect());
         }
-        anyhow::ensure!(!items.is_empty(), "--pick matches nothing");
+        match &self.filter {
+            Some(_) => anyhow::ensure!(!items.is_empty(), "--pick matches nothing"),
+            None => anyhow::ensure!(!items.is_empty(), "--pick: there are no files to pick from"),
+        }
         let ticks = match chooser {
             Some(c) => (c.0)(items.clone())
                 .await
                 .map_err(|_| anyhow::anyhow!("the checklist went away"))??
                 .ok_or(Cancelled)?,
-            None => vec![true; items.len()],
+            None if self.filter.is_none() => {
+                anyhow::bail!("--pick without a pattern needs a terminal to choose on")
+            }
+            None => items.iter().map(|i| i.ticked).collect(),
         };
         let (taken, left): (Vec<_>, Vec<_>) = items.into_iter().zip(ticks).partition(|(_, t)| *t);
         if taken.is_empty() {
             return Err(Cancelled.into());
         }
-        *self.unticked.lock().unwrap() = Some(left.into_iter().map(|(i, _)| i.path).collect());
-        Ok(taken.into_iter().map(|(i, _)| i.path).collect())
+        let paths = |v: Vec<(Item, bool)>| v.into_iter().map(|(i, _)| i.path).collect::<HashSet<_>>();
+        let ticked = paths(taken);
+        *self.choice.lock().unwrap() = Some(Choice {
+            ticked: ticked.clone(),
+            unticked: paths(left),
+        });
+        Ok(ticked)
     }
 }
 
 /// The files of a source manifest a pick is offered, in order.
 pub fn candidates(pick: &Pick, src: &[Entry]) -> Vec<Item> {
     src.iter()
-        .filter(|e| e.kind != Kind::Dir && pick.matches(&e.path))
-        .map(|e| Item {
-            path: e.path.as_str().to_string(),
-            size: e.size,
-        })
+        .filter(|e| e.kind != Kind::Dir && pick.offers(&e.path))
+        .map(|e| pick.item(&e.path, e.size))
         .collect()
 }
 
@@ -217,6 +263,7 @@ mod tests {
             .map(|p| Item {
                 path: p.to_string(),
                 size: 1,
+                ticked: true,
             })
             .collect()
     }
@@ -246,7 +293,7 @@ mod tests {
         let (c, asked) = answering(Some(vec![true, false, true]));
         let got = p.choose(items(&["a", "b", "c"]), Some(&c)).await.unwrap();
         assert_eq!(got, set(&["a", "c"]));
-        assert!(p.unticked("b") && !p.unticked("a"));
+        assert!(!p.taken(&rel("b")) && p.taken(&rel("a")));
         // Again, as a retry or a watch would: b stays out, d comes in.
         let got = p.choose(items(&["a", "b", "c", "d"]), Some(&c)).await.unwrap();
         assert_eq!(got, set(&["a", "c", "d"]));
@@ -348,5 +395,43 @@ mod tests {
         removed.sort();
         // Files go one by one; no directory is removed whole.
         assert_eq!(removed, ["b.mkv", "gone/a.mkv", "mixed/a.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_pattern_everything_is_offered_and_nothing_ticked() {
+        let p = pick(&[""]);
+        let src = [
+            entry("", Kind::Dir),
+            entry("a.mkv", Kind::File),
+            entry("b.txt", Kind::File),
+        ];
+        let offered = candidates(&p, &src);
+        assert_eq!(
+            offered.iter().map(|i| (i.path.as_str(), i.ticked)).collect::<Vec<_>>(),
+            [("a.mkv", false), ("b.txt", false)]
+        );
+        assert!(p.choose(offered.clone(), None).await.is_err());
+
+        let (c, _) = answering(Some(vec![false, true]));
+        assert_eq!(p.choose(offered, Some(&c)).await.unwrap(), set(&["b.txt"]));
+        // A file that turns up later was never chosen: it stays out.
+        let again = p.choose(items(&["a.mkv", "b.txt", "c.txt"]), Some(&c)).await.unwrap();
+        assert_eq!(again, set(&["b.txt"]));
+        assert!(p.taken(&rel("b.txt")) && !p.taken(&rel("c.txt")));
+    }
+
+    #[test]
+    fn a_bare_pick_beside_patterns_adds_nothing() {
+        let p = pick(&["", "*.mkv"]);
+        let src = [
+            entry("", Kind::Dir),
+            entry("a.mkv", Kind::File),
+            entry("b.txt", Kind::File),
+        ];
+        let offered = candidates(&p, &src);
+        assert_eq!(
+            offered.iter().map(|i| (i.path.as_str(), i.ticked)).collect::<Vec<_>>(),
+            [("a.mkv", true)]
+        );
     }
 }

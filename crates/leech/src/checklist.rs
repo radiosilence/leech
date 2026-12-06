@@ -71,7 +71,7 @@ pub struct Checklist {
 
 impl Checklist {
     pub fn new(items: Vec<Item>) -> Checklist {
-        let ticked = vec![true; items.len()];
+        let ticked = items.iter().map(|i| i.ticked).collect();
         Checklist {
             items,
             ticked,
@@ -290,6 +290,7 @@ mod tests {
                 .map(|i| Item {
                     path: format!("f{i}"),
                     size: 1000,
+                    ticked: true,
                 })
                 .collect(),
         )
@@ -343,6 +344,7 @@ mod tests {
         let l = Checklist::new(vec![Item {
             path: "a\x1b[2Jb\n".into(),
             size: 1,
+            ticked: true,
         }]);
         assert!(l.lines(1)[0].1.ends_with("a?[2Jb?"));
     }

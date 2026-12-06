@@ -90,10 +90,12 @@ struct CopyArgs {
     /// Leave out paths matching PATTERN (rsync style; may be repeated).
     #[arg(long, value_name = "PATTERN")]
     exclude: Vec<String>,
-    /// Copy only the files matching PATTERN (rsync style, as --exclude; may
-    /// be repeated). On a terminal the matches are listed to untick what is
-    /// not wanted. With --delete, nothing outside the pick is deleted.
-    #[arg(long, value_name = "PATTERN")]
+    /// Copy only the files chosen from a list on a terminal. With PATTERN
+    /// (rsync style, as --exclude; may be repeated) the matches are listed,
+    /// all ticked, and without a terminal all are taken. Without one, every
+    /// file is listed and none is ticked; put a bare --pick last. With
+    /// --delete, nothing outside the pick is deleted.
+    #[arg(long, value_name = "PATTERN", num_args = 0..=1, default_missing_value = "")]
     pick: Vec<String>,
     /// After copying, keep watching the source, here or on the host, and
     /// copy again whenever it changes, until interrupted. With --delete,
@@ -263,10 +265,12 @@ enum Cmd {
         /// Keep sharing it once complete, until interrupted.
         #[arg(long)]
         seed: bool,
-        /// Fetch only the files matching PATTERN (rsync style; may be
-        /// repeated), matched below the torrent's top directory. On a
-        /// terminal the matches are listed to untick what is not wanted.
-        #[arg(long, value_name = "PATTERN")]
+        /// Fetch only the files chosen from a list on a terminal. With
+        /// PATTERN (rsync style; may be repeated), matched below the
+        /// torrent's top directory, the matches are listed, all ticked, and
+        /// without a terminal all are taken. Without one, every file is
+        /// listed and none is ticked; put a bare --pick last.
+        #[arg(long, value_name = "PATTERN", num_args = 0..=1, default_missing_value = "")]
         pick: Vec<String>,
         /// Connect to peers through a proxy: socks5://host:port or
         /// http://host:port. Nothing listens for peers then.
