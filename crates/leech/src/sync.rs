@@ -315,10 +315,10 @@ pub async fn cycle(
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
             Err(e) => {
-                if link.as_ref().is_some_and(Link::is_closed) {
-                    if let Some(l) = link.take() {
-                        l.close().await;
-                    }
+                if link.as_ref().is_some_and(Link::is_closed)
+                    && let Some(l) = link.take()
+                {
+                    l.close().await;
                 }
                 return Err(e);
             }

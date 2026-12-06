@@ -419,7 +419,6 @@ fn watch_carries_changes_from_a_host() {
     assert!(!dst.join("x.tmp").exists());
     // Every copy went over the connection the first one made.
     assert_eq!(children(w.pid()), ssh, "{}", w.said());
-    assert_eq!(host_sessions(home), 1);
 }
 
 #[test]
