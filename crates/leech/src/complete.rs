@@ -16,7 +16,8 @@ pub fn location(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(cur) = current.to_str() else {
         return Vec::new();
     };
-    let mut out = match Location::parse(cur) {
+    let cur = unquote(cur);
+    let mut out = match Location::parse(&cur) {
         Location::Remote { host, path } => remote(&host, &path),
         Location::Local(path) => {
             let mut out = local(&path);
@@ -36,9 +37,25 @@ pub fn local_path(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(cur) = current.to_str() else {
         return Vec::new();
     };
-    let mut out = local(cur);
+    let mut out = local(&unquote(cur));
     out.sort();
     out.into_iter().map(CompletionCandidate::new).collect()
+}
+
+/// The word as the shell will pass it to leech. zsh and bash hand a
+/// completer the word as typed, so `Person\ of` is `Person of`, and a word
+/// still being typed may have a quote left open.
+fn unquote(word: &str) -> String {
+    // A closing quote after a trailing backslash would be escaped, not close.
+    let closes: &[&str] = if word.ends_with('\\') { &[""] } else { &["", "'", "\""] };
+    for close in closes {
+        if let Ok(mut words) = shell_words::split(&format!("{word}{close}"))
+            && words.len() == 1
+        {
+            return words.remove(0);
+        }
+    }
+    word.to_string()
 }
 
 /// `path` as the directory it names a part of (with its slash) and the
@@ -169,6 +186,16 @@ mod tests {
         got.sort();
         assert_eq!(got, ["phone.txt", "photos/"]);
         assert_eq!(local(&format!("{base}.h")).len(), 1);
+    }
+
+    #[test]
+    fn unquotes_the_word_being_completed() {
+        assert_eq!(unquote(r"host:/tv/Person\ of\ Int"), "host:/tv/Person of Int");
+        assert_eq!(unquote("'host:/tv/Person of"), "host:/tv/Person of");
+        assert_eq!(unquote("\"/tv/a b\"/c"), "/tv/a b/c");
+        assert_eq!(unquote("plain/path"), "plain/path");
+        // A trailing backslash escapes nothing yet: left as typed.
+        assert_eq!(unquote(r"a\"), r"a\");
     }
 
     #[test]
