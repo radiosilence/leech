@@ -1404,8 +1404,8 @@ impl Copy<'_> {
         if let Some(w) = self.whole.lock().unwrap().as_mut() {
             for (p, _) in &skipped {
                 if let Some(e) = entries.iter().find(|e| e.path == *p) {
-                    w.bytes -= e.size;
-                    w.files -= 1;
+                    w.bytes = w.bytes.saturating_sub(e.size);
+                    w.files = w.files.saturating_sub(1);
                 }
             }
         }
