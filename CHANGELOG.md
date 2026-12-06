@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.9
+
+### Changed
+
+- **A connection's request queue grows from its first round trip.** Each connection measures its delivery rate and shortest round trip, and keeps four times their product plus 16 requests outstanding when that is more than the three seconds of smoothed rate (at least 64 requests) it already kept. That sizing waits for a one-second rate sample, which held the first second of a transfer to 64 requests, or 1 MiB per round trip; the queue never falls below it.
+
+### Internal
+
+- **The README's measured speed is corrected.** Repeated, interleaved runs show one connection filling a 100 MB/s path with a 16 ms round trip, as plain TCP does; the earlier figure of about half was a single run that could not be reproduced.
+
 ## 0.0.8
 
 ### Added
