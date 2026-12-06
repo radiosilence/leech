@@ -473,6 +473,23 @@ fn a_reconnection_a_copy_rides_through_calls_for_no_other() {
 }
 
 #[test]
+fn a_watch_that_can_never_copy_ends() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    for src in [home.join("missing/").display().to_string(), "box:missing/".to_string()] {
+        let mut w = Watching::start(leech(home).arg("--watch").arg(&src).arg(home.join("dst")), home);
+        let status = std::cell::RefCell::new(None);
+        eventually("the watch to end", || {
+            *status.borrow_mut() = w.child.0.try_wait().unwrap();
+            status.borrow().is_some()
+        });
+        let status = status.into_inner().unwrap();
+        assert!(!status.success(), "{src}: {}", w.said());
+        assert!(!w.said().contains("trying again"), "{src}: {}", w.said());
+    }
+}
+
+#[test]
 fn a_watch_outlasts_a_host_that_is_away() {
     let t = tempfile::tempdir().unwrap();
     let home = t.path();

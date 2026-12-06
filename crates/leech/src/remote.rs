@@ -744,11 +744,13 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Stops any transfer and, for a host, closes the connection.
+    /// Stops any transfer and, for a host, closes the connection, which
+    /// stops the host's work by itself (`bye` to a session, or the end of
+    /// its stdin).
     pub async fn close(&self) {
-        self.stop().await;
-        if let Endpoint::Remote(r) = self {
-            r.close().await;
+        match self {
+            Endpoint::Local(w) => w.stop().await,
+            Endpoint::Remote(r) => r.close().await,
         }
     }
 

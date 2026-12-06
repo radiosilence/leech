@@ -189,7 +189,7 @@ impl Worker {
             Request::Watch { path, filter } => self.watch(&path, &filter).await,
             Request::Changed { after, now } => {
                 let seen = self.watching.lock().unwrap().as_ref().map(|w| w.seen.clone());
-                let mut seen = seen.context("nothing is being watched")?;
+                let mut seen = seen.context(crate::proto::NOT_WATCHING)?;
                 let now = seen
                     .wait_for(|s| now || s.count > after || s.stopped.is_some())
                     .await

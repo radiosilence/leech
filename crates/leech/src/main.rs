@@ -573,6 +573,11 @@ async fn watching(
         tokio::spawn(async move {
             stop_requested().await;
             stop.cancel();
+            // A second signal while the host is told to stop does not
+            // wait for it.
+            stop_requested().await;
+            eprintln!("leech: interrupted");
+            std::process::exit(i32::from(INTERRUPTED));
         })
     };
     let verbs = ("send", "sent");
@@ -591,15 +596,19 @@ async fn watching(
         let Some(result) = result else {
             break ExitCode::SUCCESS;
         };
-        let fatal = result.as_ref().is_err_and(|e| pick::cancelled(e) || remote::taken(e));
+        // A failure that leaves no link is waited out only when it is about
+        // reaching the host; a copy that can never work ends the watch.
+        let fatal = result
+            .as_ref()
+            .is_err_and(|e| pick::cancelled(e) || remote::taken(e) || (link.is_none() && !sync::passing(e)));
         let code = finish(result, style, &shown, verbs);
         if fatal || stop.is_cancelled() {
             break code;
         }
         if link.is_none() {
-            // The host is away (restarting, say) or the source cannot be
-            // watched yet: a watch is meant to outlast that, so it tries
-            // again for as long as it is left running.
+            // The host is away (restarting, say): a watch is meant to
+            // outlast that, so it tries again for as long as it is left
+            // running.
             wait = (wait * 2).clamp(2, 60);
             ui = Ui::start(style, verbose);
             *current.lock().unwrap() = ui.reporter();

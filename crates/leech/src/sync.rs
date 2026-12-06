@@ -230,6 +230,23 @@ fn retryable(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Lost>() || c.is::<Stalled>())
 }
 
+/// The ends of a watched copy could not be opened: a host down or
+/// unreachable for now, as opposed to a copy that can never work.
+#[derive(Debug)]
+pub struct Connecting;
+
+impl std::fmt::Display for Connecting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connecting")
+    }
+}
+
+/// Whether a failed copy is worth trying again later: the connection was
+/// lost or never made, rather than the copy being impossible.
+pub fn passing(e: &anyhow::Error) -> bool {
+    retryable(e) || e.downcast_ref::<Connecting>().is_some()
+}
+
 /// What an attempt got done before it failed, counted from its events.
 #[derive(Debug, Default, Clone, Copy)]
 struct Tally {
@@ -273,17 +290,22 @@ pub async fn cycle(
     loop {
         attempt += 1;
         let tally = Arc::new(Mutex::new(Tally::default()));
-        report(Report::Phase {
-            phase: Phase::Connecting,
-        });
         let result = async {
             if link.is_none() {
+                report(Report::Phase {
+                    phase: Phase::Connecting,
+                });
                 // Kept where the caller can close it as soon as it exists,
                 // so a run stopped while it is starting still ends the host
                 // session.
-                *link = Some(Link::connect(src, dst, opts, report).await?);
+                let connected = Link::connect(src, dst, opts, report).await;
+                *link = Some(match connected {
+                    Ok(l) => l,
+                    Err(e) if opts.watch => return Err(e.context(Connecting)),
+                    Err(e) => return Err(e),
+                });
                 if let Some(l) = link.as_mut()
-                    && let Err(e) = l.start(src, dst, opts, report).await
+                    && let Err(e) = l.start(report).await
                 {
                     close(link).await;
                     return Err(e);
@@ -352,6 +374,13 @@ pub struct Link {
     reconnects: Option<tokio::sync::watch::Receiver<u64>>,
     /// Changes to the watched source that a copy has started after.
     seen: u64,
+    /// Names the run, for claiming it on a host.
+    key: String,
+    /// What `--watch` watches: the source's path and what is left out.
+    watch: Option<(String, FilterSpec)>,
+    /// The request waiting for the next change, kept between waits: a
+    /// reconnection does not end it, and it is sent again by itself.
+    asked: Option<std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Changes>> + Send>>>,
 }
 
 impl Link {
@@ -370,31 +399,39 @@ impl Link {
             d: Arc::new(d),
             events: rx,
             seen: 0,
+            key: run_key(src, dst),
+            watch: opts.watch.then(|| {
+                (
+                    src.path().to_string(),
+                    FilterSpec {
+                        exclude: opts.exclude.clone(),
+                    },
+                )
+            }),
+            asked: None,
         })
     }
 
     /// Claims the run on the host and, for `--watch`, starts watching the
     /// source.
-    async fn start(&mut self, src: &Location, dst: &Location, opts: &Options, report: &Reporter) -> anyhow::Result<()> {
-        let key = run_key(src, dst);
+    async fn start(&mut self, report: &Reporter) -> anyhow::Result<()> {
         for e in [&self.s, &self.d] {
             if matches!(**e, Endpoint::Remote(_)) {
-                e.call(Request::Claim { key: key.clone() }).await?;
+                e.call(Request::Claim { key: self.key.clone() }).await?;
             }
         }
-        if opts.watch {
+        if let Some((path, filter)) = &self.watch {
             // Watching starts before the first copy, so a change made
             // during it is not missed.
             let c = self
                 .s
                 .get::<Changes>(Request::Watch {
-                    path: src.path().to_string(),
-                    filter: FilterSpec {
-                        exclude: opts.exclude.clone(),
-                    },
+                    path: path.clone(),
+                    filter: filter.clone(),
                 })
                 .await
-                .with_context(|| format!("watching {src}"))?;
+                .with_context(|| format!("watching {path}"))?;
+            self.asked = None;
             self.seen = c.count;
             if let Some(message) = c.notice {
                 report(Report::Warning { message });
@@ -419,9 +456,6 @@ impl Link {
     /// copy too. Warnings from either end are passed on meanwhile. An error
     /// means the link is no use any more.
     pub async fn changed(&mut self, report: &Reporter) -> anyhow::Result<()> {
-        let (s, after) = (self.s.clone(), self.seen);
-        let asked = async move { s.get::<Changes>(Request::Changed { after, now: false }).await };
-        tokio::pin!(asked);
         enum Woke {
             Changed(anyhow::Result<Changes>),
             Reconnected,
@@ -429,6 +463,10 @@ impl Link {
             Event(Side, Event),
         }
         loop {
+            let asked = self.asked.get_or_insert_with(|| {
+                let (s, after) = (self.s.clone(), self.seen);
+                Box::pin(async move { s.get::<Changes>(Request::Changed { after, now: false }).await })
+            });
             let reconnects = self.reconnects.as_mut();
             let reconnected = async move {
                 let Some(r) = reconnects else {
@@ -439,7 +477,7 @@ impl Link {
                 }
             };
             let woke = tokio::select! {
-                r = &mut asked => Woke::Changed(r),
+                r = asked.as_mut() => Woke::Changed(r),
                 () = reconnected => Woke::Reconnected,
                 e = self.s.lost() => Woke::Lost(e),
                 e = self.d.lost() => Woke::Lost(e),
@@ -447,26 +485,41 @@ impl Link {
             };
             match woke {
                 Woke::Changed(r) => {
-                    let c = r?;
-                    self.seen = c.count;
+                    self.asked = None;
+                    let c = match r {
+                        Ok(c) => c,
+                        Err(e) if not_watching(&e) => return self.watch_again(report).await,
+                        Err(e) => return Err(e),
+                    };
                     if let Some(message) = c.notice {
                         report(Report::Warning { message });
                     }
+                    // Asked before a catch-up copy that has covered it.
+                    if c.count <= self.seen {
+                        continue;
+                    }
+                    self.seen = c.count;
                     return Ok(());
                 }
                 Woke::Reconnected => {
-                    report(Report::Note {
-                        message: "copying again in case anything changed while disconnected".into(),
-                    });
                     // The copy about to start covers whatever the host has
-                    // counted so far.
+                    // counted so far; the request waiting for a change was
+                    // sent again and stays.
                     let now = self
                         .s
                         .get::<Changes>(Request::Changed {
                             after: self.seen,
                             now: true,
                         })
-                        .await?;
+                        .await;
+                    let now = match now {
+                        Ok(c) => c,
+                        Err(e) if not_watching(&e) => return self.watch_again(report).await,
+                        Err(e) => return Err(e),
+                    };
+                    report(Report::Note {
+                        message: "copying again in case anything changed while disconnected".into(),
+                    });
                     self.seen = now.count;
                     if let Some(message) = now.notice {
                         report(Report::Warning { message });
@@ -479,6 +532,21 @@ impl Link {
             }
         }
     }
+
+    /// Claims the run and watches the source again, for a host session
+    /// that is not the one the watch was started in; a copy follows, since
+    /// what changed meanwhile is unknown.
+    async fn watch_again(&mut self, report: &Reporter) -> anyhow::Result<()> {
+        report(Report::Note {
+            message: "the host session was started afresh; watching the source again".into(),
+        });
+        self.start(report).await
+    }
+}
+
+/// Whether `e` says the source's end is not watching anything.
+fn not_watching(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(crate::proto::NOT_WATCHING)
 }
 
 async fn open(

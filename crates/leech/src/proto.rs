@@ -28,6 +28,10 @@ pub fn silence() -> std::time::Duration {
 pub fn heartbeat() -> std::time::Duration {
     silence() / 6
 }
+/// The error a `changed` request gets when nothing is watched: a host
+/// session started afresh since the watch began.
+pub const NOT_WATCHING: &str = "nothing is being watched";
+
 /// The line `leech serve --stdio` prints first: `LEECH-HELLO <protocol> <version> <os> <arch>`.
 pub const HELLO: &str = "LEECH-HELLO";
 
