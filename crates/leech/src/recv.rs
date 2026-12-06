@@ -897,6 +897,7 @@ impl Finisher {
             files_active,
             active,
             peers: PeerProgress::list(&s.peers),
+            batch: 0,
         }));
     }
 

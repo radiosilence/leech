@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped whenever a message changes shape. Both ends must agree.
-pub const PROTOCOL: &str = "leech/5";
+pub const PROTOCOL: &str = "leech/6";
 
 /// How long either end waits on a silent control channel before taking the
 /// connection to be dead. `LEECH_SILENCE` (seconds) overrides it, for tests.
@@ -141,13 +141,23 @@ pub enum Request {
         root: String,
         filter: FilterSpec,
     },
-    /// Hashes `files` below `root` into a torrent, ready to `seed`.
+    /// Hashes `files` below `root` into a torrent, ready to `seed`. A copy
+    /// sent in batches builds the next batch while the last is sent; its
+    /// events carry `batch`.
     Build {
         root: String,
         files: Vec<RelPath>,
+        #[serde(default)]
+        batch: u32,
+        /// Chosen once for the whole copy, so a batch built again after an
+        /// interruption finds its piece hashes cached.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        piece_length: Option<u64>,
     },
-    /// Serves the built torrent.
+    /// Serves the torrent built for `batch`.
     Seed {
+        #[serde(default)]
+        batch: u32,
         net: Net,
         tls: Option<String>,
         /// Bytes a second to hold the transfer to.
@@ -161,6 +171,8 @@ pub enum Request {
     /// Fetches the torrent `info` (base64) into `root`, the i-th file of the
     /// torrent (padding aside) going to `files[i]`.
     Receive {
+        #[serde(default)]
+        batch: u32,
         root: String,
         info: String,
         files: Vec<RecvFile>,
@@ -172,8 +184,11 @@ pub enum Request {
     /// Resolves when the transfer `receive` started is over.
     Wait,
     /// Tells the receiver to stop fetching `pieces` and fail the files in
-    /// them: the sender cannot read them.
+    /// them: the sender cannot read them. Ignored unless `batch` is the
+    /// one being received.
     GiveUp {
+        #[serde(default)]
+        batch: u32,
         pieces: Vec<u32>,
         reason: String,
     },
@@ -315,6 +330,10 @@ pub struct ListEntry {
 /// A transfer's state, sent a few times a second while it runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// The batch of a copy sent in batches this is about. A copy's progress
+    /// report counts the whole copy instead.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub batch: u32,
     /// Payload bytes verified, including those present before starting.
     pub verified: u64,
     pub total: u64,
@@ -341,6 +360,10 @@ pub struct Snapshot {
     /// [`PEERS_SHOWN`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerProgress>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Most files in progress a [`Snapshot`] lists.
@@ -442,6 +465,9 @@ pub enum Event {
         done: u64,
         total: u64,
         cached: u64,
+        /// As [`Snapshot::batch`].
+        #[serde(default, skip_serializing_if = "is_zero")]
+        batch: u32,
     },
     /// Receiver checking what it already has.
     Checking {
@@ -461,6 +487,8 @@ pub enum Event {
     Unreadable {
         piece: u32,
         error: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        batch: u32,
     },
     /// A connection to the peer could not be made; it will be tried again.
     ConnectFailed {
@@ -544,6 +572,7 @@ mod tests {
                 done: 1,
                 total: 2,
                 cached: 0,
+                batch: 0,
             }),
             ..ServerMsg::default()
         };

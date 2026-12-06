@@ -233,6 +233,7 @@ pub async fn share(opts: &ShareOptions, report: &Reporter, stop: CancellationTok
             message: format!("left out {path}: {why}"),
         });
     }
+    let prepared = prepared.context("none of the files could be read")?;
     let info = prepared.info.clone();
 
     let session = listen(opts.swarm.port, opts.swarm.dht, Connector::default()).await?;
