@@ -78,7 +78,7 @@ impl Ui {
     /// Shows `--pick`'s checklist, when both stderr and stdin are a
     /// terminal.
     pub fn chooser(&self) -> Option<Chooser> {
-        if self.style != Style::Tty || !std::io::stdin().is_terminal() {
+        if !can_choose(self.style) {
             return None;
         }
         let tx = self.tx.clone();
@@ -108,8 +108,13 @@ impl Pace {
     const WINDOW: Duration = Duration::from_secs(10);
 
     fn update(&mut self, now: Instant, done: u64) {
-        // A count that goes back is a new run of the phase.
-        if self.samples.back().is_some_and(|&(_, d)| done < d) {
+        // A count that goes back, or one silent for a whole window (a
+        // retried attempt), is a new run of the phase.
+        if self
+            .samples
+            .back()
+            .is_some_and(|&(t, d)| done < d || now.saturating_duration_since(t) > Self::WINDOW)
+        {
             self.samples.clear();
         }
         self.samples.push_back((now, done));
@@ -125,7 +130,8 @@ impl Pace {
         (secs >= 1.0).then(|| ((d1 - d0) as f64 / secs) as u64)
     }
 
-    /// `  88 MB/s  eta 28s`, or nothing until a rate is known.
+    /// `  88 MB/s  eta 28s`, or nothing until a rate is known. The time
+    /// left is of `total - done` at the rate.
     fn describe(&self, done: u64, total: u64) -> String {
         match self.rate() {
             Some(0) => format!("  {}  eta --", units::rate(0)),
@@ -137,6 +143,12 @@ impl Pace {
             None => String::new(),
         }
     }
+}
+
+/// Whether `--pick`'s checklist can be shown: stderr and stdin are a
+/// terminal, and neither `--json` nor `--quiet` was given.
+pub fn can_choose(style: Style) -> bool {
+    style == Style::Tty && std::io::stdin().is_terminal()
 }
 
 struct View {
@@ -403,7 +415,8 @@ impl View {
             Report::Event { event, .. } => match event {
                 Event::Hashing { done, total, cached } => {
                     self.hashing = (done, total, cached);
-                    self.hash_pace.update(Instant::now(), done);
+                    // Cached pieces come at once; the rate is of those read.
+                    self.hash_pace.update(Instant::now(), done.saturating_sub(cached));
                 }
                 Event::Checking { done, total } => {
                     self.checking = (done, total);

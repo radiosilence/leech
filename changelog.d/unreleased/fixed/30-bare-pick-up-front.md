@@ -1,0 +1,1 @@
+- **A bare `--pick` without a terminal is refused at once.** It failed only after connecting, and under `--watch` repeated the error on every change.
