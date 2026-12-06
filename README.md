@@ -1,4 +1,4 @@
-# muzamana
+# muzamana مزامنة
 
 muzamana, run as `mza`, copies files between machines the way `rsync` does, but moves the data as a private BitTorrent transfer over several TCP connections. SSH only starts `mza serve` on the far end and carries a short control exchange. The same engine shares and fetches public torrents, with the DHT and magnet links.
 
