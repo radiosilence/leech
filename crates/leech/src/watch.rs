@@ -273,7 +273,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut w = Watcher::with(t.path(), filter(&["*.tmp"]), None).unwrap();
         assert!(w.notice().is_none());
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // FSEvents can report the directory's own creation, made just
+        // before watching began.
+        let _ = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
         std::fs::write(t.path().join("skip.tmp"), b"x").unwrap();
         let quiet = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
         assert!(quiet.is_err(), "an excluded file counted as a change");
@@ -289,6 +291,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut w = Watcher::with(t.path(), filter(&[]), None).unwrap();
         let root = t.path().canonicalize().unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
         for i in 0..5 {
             w.tx.send(Msg::Path(root.join(format!("f{i}")))).unwrap();
         }
