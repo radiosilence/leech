@@ -95,7 +95,7 @@ struct CopyArgs {
     /// not wanted. With --delete, nothing outside the pick is deleted.
     #[arg(long, value_name = "PATTERN")]
     pick: Vec<String>,
-    /// After copying, keep watching the source (which must be local) and
+    /// After copying, keep watching the source, here or on the host, and
     /// copy again whenever it changes, until interrupted. With --delete,
     /// removals are carried over too.
     #[arg(short = 'w', long, conflicts_with = "dry_run")]
@@ -519,6 +519,7 @@ async fn copy(a: CopyArgs) -> ExitCode {
         limit: a.net.limit,
         retries: a.retries,
         stall: Duration::from_secs(a.net.stall.max(5)),
+        watch: false,
     };
     if a.watch {
         return watching(&src, &dst, &opts, style, a.out.verbose)
@@ -539,7 +540,9 @@ async fn copy(a: CopyArgs) -> ExitCode {
 }
 
 /// `--watch`: copies, then again after each change to the source, until
-/// interrupted. A copy that fails is reported and watching carries on.
+/// interrupted. The source's end watches it, and the connections to a host
+/// stay open between copies. A copy that fails is reported and watching
+/// carries on, for as long as the host can be reached.
 async fn watching(
     src: &Location,
     dst: &Location,
@@ -547,41 +550,75 @@ async fn watching(
     style: Style,
     verbose: bool,
 ) -> anyhow::Result<ExitCode> {
-    let Location::Local(path) = src else {
-        anyhow::bail!("--watch needs a local source");
-    };
-    let filter = filter::Filter::new(&proto::FilterSpec {
-        exclude: opts.exclude.clone(),
-    })?;
-    // Watching starts before the first copy, so a change made during it
-    // is not missed.
-    let mut watcher = watch::Watcher::new(std::path::Path::new(path), filter)?;
     let mut opts = opts.clone();
-    loop {
-        let ui = Ui::start(style, verbose);
+    opts.watch = true;
+    // Notes about a host's connection come between copies as well as
+    // during them: they go to whichever display is current.
+    let current: std::sync::Arc<std::sync::Mutex<sync::Reporter>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::new(|_| {})));
+    let report: sync::Reporter = {
+        let current = current.clone();
+        std::sync::Arc::new(move |r| {
+            let to = current.lock().unwrap().clone();
+            to(r)
+        })
+    };
+    let mut link = None;
+    let mut ui = Ui::start(style, verbose);
+    let code = loop {
+        *current.lock().unwrap() = ui.reporter();
         opts.chooser = ui.chooser();
         let result = tokio::select! {
-            r = sync::run(src, dst, &opts, ui.reporter()) => Some(r),
+            r = sync::cycle(&mut link, src, dst, &opts, &report) => Some(r),
             _ = stop_requested() => None,
         };
         let shown = ui.finish().await;
         let Some(result) = result else {
-            return Ok(ExitCode::SUCCESS);
+            break ExitCode::SUCCESS;
         };
-        if let Err(e) = &result
-            && pick::cancelled(e)
-        {
-            return Ok(finish(result, style, &shown, ("send", "sent")));
+        let fatal = result.as_ref().is_err_and(|e| pick::cancelled(e) || remote::taken(e));
+        let code = finish(result, style, &shown, ("send", "sent"));
+        // Without a link there is nothing to watch with.
+        if fatal || link.is_none() {
+            break code;
         }
-        let _ = finish(result, style, &shown, ("send", "sent"));
         if style == Style::Tty {
             eprintln!("watching {src} for changes (ctrl-c to stop)");
         }
-        tokio::select! {
-            r = watcher.changed() => r?,
-            _ = stop_requested() => return Ok(ExitCode::SUCCESS),
+        ui = Ui::start(style, verbose);
+        *current.lock().unwrap() = ui.reporter();
+        let Some(l) = link.as_mut() else { continue };
+        let woke = tokio::select! {
+            r = l.changed(&report) => Some(r),
+            _ = stop_requested() => None,
+        };
+        match woke {
+            None => {
+                ui.finish().await;
+                break ExitCode::SUCCESS;
+            }
+            Some(Ok(())) => {}
+            Some(Err(e)) if remote::taken(&e) => {
+                ui.finish().await;
+                eprintln!("leech: {e:#}");
+                break ExitCode::FAILURE;
+            }
+            // The next copy connects again.
+            Some(Err(e)) => {
+                report(sync::Report::Warning {
+                    message: format!("{e:#}"),
+                });
+                if let Some(l) = link.take() {
+                    l.close().await;
+                }
+            }
         }
+    };
+    *current.lock().unwrap() = std::sync::Arc::new(|_| {});
+    if let Some(l) = link {
+        l.close().await;
     }
+    Ok(code)
 }
 
 /// Runs `share` or `get` with progress shown as `out` says, stopping it on

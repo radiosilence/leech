@@ -337,6 +337,159 @@ fn watch_carries_changes_until_stopped() {
     assert!(!dst.join("x.tmp").exists());
 }
 
+/// A `--watch` left running, its output going to files the test can read
+/// as it goes.
+struct Watching {
+    child: Background,
+    out: PathBuf,
+    err: PathBuf,
+}
+
+impl Watching {
+    fn start(c: &mut Command, dir: &Path) -> Watching {
+        let (out, err) = (dir.join("watch.out"), dir.join("watch.err"));
+        let child = c
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(fs::File::create(&err).unwrap())
+            .spawn()
+            .unwrap();
+        Watching {
+            child: Background(child),
+            out,
+            err,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.0.id()
+    }
+
+    /// What it has printed so far, stdout and stderr together.
+    fn said(&self) -> String {
+        fs::read_to_string(&self.out).unwrap_or_default() + &fs::read_to_string(&self.err).unwrap_or_default()
+    }
+
+    /// Copies finished so far, with `--json`.
+    fn copies(&self) -> usize {
+        fs::read_to_string(&self.out)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(r#""type":"done""#))
+            .count()
+    }
+}
+
+/// The processes `pid` has started: for leech, its ssh connections.
+fn children(pid: u32) -> Vec<String> {
+    let out = Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn watch_carries_changes_from_a_host() {
+    let t = short_home();
+    let home = t.path();
+    let (src, dst) = (home.join("src"), home.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), "one").unwrap();
+    let w = Watching::start(
+        leech(home)
+            .args(["--json", "--watch", "--delete", "--exclude", "*.tmp"])
+            .arg("box:src/")
+            .arg(&dst),
+        home,
+    );
+    eventually("the first copy", || w.copies() == 1);
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "one");
+    let ssh = children(w.pid());
+    assert_eq!(ssh.len(), 1, "{ssh:?}");
+
+    fs::write(src.join("b.txt"), "two").unwrap();
+    fs::write(src.join("a.txt"), "changed").unwrap();
+    eventually("the changes", || {
+        fs::read_to_string(dst.join("a.txt")).ok().as_deref() == Some("changed") && dst.join("b.txt").exists()
+    });
+    fs::remove_file(src.join("b.txt")).unwrap();
+    eventually("the deletion", || !dst.join("b.txt").exists());
+    fs::write(src.join("x.tmp"), "skip").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!dst.join("x.tmp").exists());
+    // Every copy went over the connection the first one made.
+    assert_eq!(children(w.pid()), ssh, "{}", w.said());
+    assert_eq!(host_sessions(home), 1);
+}
+
+#[test]
+fn a_watch_copies_again_after_reconnecting() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let (src, dst) = (home.join("src"), home.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), "one").unwrap();
+    let w = Watching::start(leech(home).args(["--json", "--watch"]).arg("roam:src/").arg(&dst), home);
+    eventually("the first copy", || w.copies() == 1);
+    drop_control(w.pid());
+    // Changes made while disconnected cannot be known here, so the
+    // reconnection alone calls for a copy.
+    eventually("a copy after reconnecting", || w.copies() == 2);
+    assert!(w.said().contains("reconnected to roam"), "{}", w.said());
+    fs::write(src.join("b.txt"), "two").unwrap();
+    eventually("a change after reconnecting", || dst.join("b.txt").exists());
+}
+
+#[test]
+fn a_host_that_cannot_watch_rescans() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let (src, dst) = (home.join("src"), home.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), "one").unwrap();
+    let w = Watching::start(
+        leech(home)
+            .env("LEECH_WATCH_POLL", "1")
+            .args(["--watch"])
+            .arg("box:src/")
+            .arg(&dst),
+        home,
+    );
+    eventually("the first copy", || dst.join("a.txt").exists());
+    fs::write(src.join("b.txt"), "two").unwrap();
+    eventually("the change", || dst.join("b.txt").exists());
+    let said = w.said();
+    assert_eq!(said.matches("rescanning every 1s").count(), 1, "{said}");
+}
+
+#[test]
+fn an_interrupted_watch_ends_the_host_session() {
+    let t = short_home();
+    let home = t.path();
+    let src = home.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), "one").unwrap();
+    for (sig, from, to) in [
+        (
+            "-INT",
+            "box:src/".to_string(),
+            home.join("pulled").display().to_string(),
+        ),
+        ("-TERM", format!("{}/", src.display()), "box:pushed".to_string()),
+    ] {
+        let mut w = Watching::start(leech(home).args(["--json", "--watch"]).arg(&from).arg(&to), home);
+        eventually("the first copy", || w.copies() == 1);
+        let ssh = children(w.pid());
+        fs::write(src.join("a.txt"), format!("after {sig}")).unwrap();
+        eventually("the change", || w.copies() == 2);
+        assert_eq!(children(w.pid()), ssh, "{}", w.said());
+        Command::new("kill").args([sig, &w.pid().to_string()]).status().unwrap();
+        w.child.0.wait().unwrap();
+        eventually("the host session to end", || host_sessions(home) == 0);
+        assert_eq!(session_files(home), Vec::<String>::new());
+    }
+}
+
 #[test]
 fn serve_stops_when_the_other_end_goes_quiet() {
     let t = tempfile::tempdir().unwrap();

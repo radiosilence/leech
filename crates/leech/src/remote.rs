@@ -303,6 +303,7 @@ impl Ssh {
             pending: Mutex::new(Pending::default()),
             closed: CancellationToken::new(),
             closing: CancellationToken::new(),
+            reconnects: tokio::sync::watch::Sender::new(0),
         });
         let writer = Arc::new(tokio::sync::Mutex::new(Some(conn.stdin)));
         let child = Arc::new(Mutex::new(Some(conn.child)));
@@ -360,6 +361,11 @@ struct Gone(String);
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Taken(String);
+
+/// Whether `e` says another run took the session over.
+pub fn taken(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Taken>())
+}
 
 /// A started `leech serve`, past its hello line.
 struct Conn {
@@ -472,6 +478,7 @@ async fn supervise(mut s: Supervisor) {
             }
         };
         (s.note)(format!("reconnected to {}", s.ssh.host));
+        s.inner.reconnects.send_modify(|n| *n += 1);
         let resend: Vec<Vec<u8>> = {
             let p = s.inner.pending.lock().unwrap();
             let mut calls: Vec<_> = p.calls.iter().map(|(id, (_, line))| (*id, line.clone())).collect();
@@ -550,6 +557,8 @@ struct Shared {
     closed: CancellationToken,
     /// Cancelled when this end is finishing: a drop is not reconnected.
     closing: CancellationToken,
+    /// Reconnections made so far.
+    reconnects: tokio::sync::watch::Sender<u64>,
 }
 
 impl Shared {
@@ -574,7 +583,7 @@ pub struct Remote {
 impl Remote {
     fn lost(&self, why: &str) -> anyhow::Error {
         if self.inner.pending.lock().unwrap().taken {
-            return anyhow::anyhow!("{why}");
+            return Taken(why.to_string()).into();
         }
         Lost(format!("lost the connection to {}: {why}", self.inner.host)).into()
     }
@@ -617,6 +626,11 @@ impl Remote {
                 Err(self.lost(why.as_deref().unwrap_or("the connection closed")))
             }
         }
+    }
+
+    /// Changes each time the connection is made again after a drop.
+    pub fn reconnects(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.reconnects.subscribe()
     }
 
     /// Resolves once the connection is gone for good.
@@ -680,14 +694,37 @@ impl Endpoint {
         }
     }
 
-    /// Stops any transfer and, for a host, closes the connection.
-    pub async fn close(&self) {
+    /// Stops any transfer, leaving the connection open for another.
+    pub async fn stop(&self) {
         match self {
             Endpoint::Local(w) => w.stop().await,
             Endpoint::Remote(r) => {
                 let _ = tokio::time::timeout(Duration::from_secs(5), r.call(Request::Stop)).await;
-                r.close().await;
             }
+        }
+    }
+
+    /// Stops any transfer and, for a host, closes the connection.
+    pub async fn close(&self) {
+        self.stop().await;
+        if let Endpoint::Remote(r) = self {
+            r.close().await;
+        }
+    }
+
+    /// Whether the connection to a host is gone for good.
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Endpoint::Local(_) => false,
+            Endpoint::Remote(r) => r.inner.closed.is_cancelled(),
+        }
+    }
+
+    /// For a host, what changes each time the connection is made again.
+    pub fn reconnects(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        match self {
+            Endpoint::Local(_) => None,
+            Endpoint::Remote(r) => Some(r.reconnects()),
         }
     }
 }

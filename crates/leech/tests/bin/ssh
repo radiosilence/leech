@@ -71,7 +71,7 @@ if hang and os.path.exists(hang):
 home = os.environ["FAKE_SSH_HOME"]
 env = {"HOME": home, "PATH": "/usr/bin:/bin", "SHELL": "/bin/sh"}
 # Timings a test shortens apply on the "host" too.
-for k in ("LEECH_SILENCE", "LEECH_LINGER"):
+for k in ("LEECH_SILENCE", "LEECH_LINGER", "LEECH_WATCH_POLL"):
     if k in os.environ:
         env[k] = os.environ[k]
 os.chdir(home)

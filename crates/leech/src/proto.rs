@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped whenever a message changes shape. Both ends must agree.
-pub const PROTOCOL: &str = "leech/4";
+pub const PROTOCOL: &str = "leech/5";
 
 /// How long either end waits on a silent control channel before taking the
 /// connection to be dead. `LEECH_SILENCE` (seconds) overrides it, for tests.
@@ -192,6 +192,19 @@ pub enum Request {
     List {
         path: String,
     },
+    /// Starts watching `path` (a directory and everything below it, or one
+    /// file) for changes a copy would carry, leaving out what `filter`
+    /// does. Answered with [`Changes`] once watching.
+    Watch {
+        path: String,
+        filter: FilterSpec,
+    },
+    /// Answered with [`Changes`] once the watched source has settled after
+    /// more changes than `after` counts. Asking does not consume a change,
+    /// so a request abandoned by this end costs nothing.
+    Changed {
+        after: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +255,17 @@ pub struct ManifestReply {
 pub struct ApplyReply {
     /// Operations that failed, by path, with why.
     pub failed: Vec<(RelPath, String)>,
+}
+
+/// Where a watch is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Changes {
+    /// Settled changes since watching started.
+    pub count: u64,
+    /// Why the source is rescanned rather than watched, the first time an
+    /// answer could say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
