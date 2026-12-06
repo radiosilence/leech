@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+### Fixed
+
+- **A bare `--pick` without a terminal is refused at once.** It failed only after connecting, and under `--watch` repeated the error on every change.
+- **The hashing time left counts only bytes read.** Pieces found in the hash cache arrive almost at once and made the estimate far too short.
+
 ## 0.1.0
 
 ### Added
