@@ -169,10 +169,12 @@ impl Watcher {
 fn handler(tx: &mpsc::UnboundedSender<Msg>) -> impl Fn(notify::Result<notify::Event>) + Send + 'static {
     let tx = tx.clone();
     move |res| match res {
-        Ok(e) if e.need_rescan() => {
+        // Dropped events with no path say nothing about where; those with
+        // one (FSEvents coalescing below a directory) are filtered by it.
+        Ok(e) if e.need_rescan() && e.paths.is_empty() => {
             let _ = tx.send(Msg::Rescan);
         }
-        Ok(e) if !matches!(e.kind, EventKind::Access(_)) => {
+        Ok(e) if e.need_rescan() || !matches!(e.kind, EventKind::Access(_)) => {
             for p in e.paths {
                 let _ = tx.send(Msg::Path(p));
             }
