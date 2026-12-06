@@ -1,0 +1,1 @@
+- **Hashing and checking show a rate and time left.** Long runs of either no longer give only bytes done; the estimate uses the last ten seconds.
