@@ -1,0 +1,1 @@
+- **The README and crate description open with what the design is for.** Resilience over poor connections, which the rest of the README already explained, is now the first thing said.

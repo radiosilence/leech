@@ -1,6 +1,6 @@
 [package]
 name = "muzamana"
-description = "Copies files between machines over BitTorrent, negotiated over SSH"
+description = "Copies files between machines over BitTorrent, negotiated over SSH, and carries on over poor connections"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
