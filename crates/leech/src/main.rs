@@ -608,16 +608,12 @@ async fn watching(
                 report(sync::Report::Warning {
                     message: format!("{e:#}"),
                 });
-                if let Some(l) = link.take() {
-                    l.close().await;
-                }
+                sync::close(&mut link).await;
             }
         }
     };
     *current.lock().unwrap() = std::sync::Arc::new(|_| {});
-    if let Some(l) = link {
-        l.close().await;
-    }
+    sync::close(&mut link).await;
     Ok(code)
 }
 

@@ -477,25 +477,31 @@ async fn supervise(mut s: Supervisor) {
                 }
             }
         };
-        (s.note)(format!("reconnected to {}", s.ssh.host));
-        s.inner.reconnects.send_modify(|n| *n += 1);
-        let resend: Vec<Vec<u8>> = {
-            let p = s.inner.pending.lock().unwrap();
-            let mut calls: Vec<_> = p.calls.iter().map(|(id, (_, line))| (*id, line.clone())).collect();
-            calls.sort_by_key(|(id, _)| *id);
-            calls.into_iter().map(|(_, line)| line).collect()
-        };
-        let mut stdin = conn.stdin;
-        for line in resend {
-            if stdin.write_all(&line).await.is_err() {
-                break;
+        {
+            // Held until the new connection is in place: a call made
+            // meanwhile is either among those sent again or waits to send
+            // itself, never neither.
+            let mut writer = s.writer.lock().await;
+            let resend: Vec<Vec<u8>> = {
+                let p = s.inner.pending.lock().unwrap();
+                let mut calls: Vec<_> = p.calls.iter().map(|(id, (_, line))| (*id, line.clone())).collect();
+                calls.sort_by_key(|(id, _)| *id);
+                calls.into_iter().map(|(_, line)| line).collect()
+            };
+            let mut stdin = conn.stdin;
+            for line in resend {
+                if stdin.write_all(&line).await.is_err() {
+                    break;
+                }
             }
+            let _ = stdin.flush().await;
+            *writer = Some(stdin);
         }
-        let _ = stdin.flush().await;
-        *s.writer.lock().await = Some(stdin);
         *s.child.lock().unwrap() = Some(conn.child);
         s.stdout = conn.stdout;
         s.stderr = conn.stderr;
+        (s.note)(format!("reconnected to {}", s.ssh.host));
+        s.inner.reconnects.send_modify(|n| *n += 1);
     }
 }
 
@@ -570,6 +576,19 @@ impl Shared {
     }
 }
 
+/// Removes a call from those waiting for an answer when it is dropped,
+/// answered or not.
+struct Forget<'a> {
+    inner: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.inner.pending.lock().unwrap().calls.remove(&self.id);
+    }
+}
+
 /// `leech serve` running on a host.
 pub struct Remote {
     inner: Arc<Shared>,
@@ -603,6 +622,10 @@ impl Remote {
         if let Some(why) = closed {
             return Err(self.lost(&why));
         }
+        // A call given up on (a timeout, a select that went another way) is
+        // not sent again after reconnecting: sent late, a `stop` meant for
+        // one copy would end the next.
+        let _forget = Forget { inner: &self.inner, id };
         let written = {
             let mut w = self.writer.lock().await;
             match w.as_mut() {

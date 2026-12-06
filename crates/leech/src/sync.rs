@@ -277,9 +277,20 @@ pub async fn cycle(
             phase: Phase::Connecting,
         });
         let result = async {
-            let l = match link {
-                Some(l) => l,
-                None => link.insert(Link::open(src, dst, opts, report).await?),
+            if link.is_none() {
+                // Kept where the caller can close it as soon as it exists,
+                // so a run stopped while it is starting still ends the host
+                // session.
+                *link = Some(Link::connect(src, dst, opts, report).await?);
+                if let Some(l) = link.as_mut()
+                    && let Err(e) = l.start(src, dst, opts, report).await
+                {
+                    close(link).await;
+                    return Err(e);
+                }
+            }
+            let Some(l) = link.as_mut() else {
+                bail!("no connection to copy over");
             };
             once(l, src, dst, opts, report, &mut tunnel, &tally).await
         }
@@ -295,9 +306,7 @@ pub async fn cycle(
                 return Ok(o);
             }
             Err(e) if retryable(&e) && opts.retries.is_none_or(|n| failures < n) => {
-                if let Some(l) = link.take() {
-                    l.close().await;
-                }
+                close(link).await;
                 let t = *tally.lock().unwrap();
                 carried.files += t.files;
                 carried.bytes += t.bytes;
@@ -315,15 +324,22 @@ pub async fn cycle(
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
             Err(e) => {
-                if link.as_ref().is_some_and(Link::is_closed)
-                    && let Some(l) = link.take()
-                {
-                    l.close().await;
+                if link.as_ref().is_some_and(Link::is_closed) {
+                    close(link).await;
                 }
                 return Err(e);
             }
         }
     }
+}
+
+/// Closes `link`, if open. It stays in place until closed, so a close
+/// that is itself interrupted can be made again.
+pub async fn close(link: &mut Option<Link>) {
+    if let Some(l) = link.as_ref() {
+        l.close().await;
+    }
+    *link = None;
 }
 
 /// The two ends of a copy, open for as long as copies keep being made
@@ -339,24 +355,35 @@ pub struct Link {
 }
 
 impl Link {
-    async fn open(src: &Location, dst: &Location, opts: &Options, report: &Reporter) -> anyhow::Result<Link> {
+    /// Opens both ends.
+    async fn connect(src: &Location, dst: &Location, opts: &Options, report: &Reporter) -> anyhow::Result<Link> {
         let (events, rx) = mpsc::unbounded_channel();
-        let key = run_key(src, dst);
         let (s, d) = tokio::try_join!(
-            open(src, Side::Src, opts, &events, report, &key),
-            open(dst, Side::Dst, opts, &events, report, &key)
+            open(src, Side::Src, opts, &events, report),
+            open(dst, Side::Dst, opts, &events, report)
         )?;
-        let mut link = Link {
+        Ok(Link {
             reconnects: s.reconnects().or_else(|| d.reconnects()),
             s: Arc::new(s),
             d: Arc::new(d),
             events: rx,
             seen: 0,
-        };
+        })
+    }
+
+    /// Claims the run on the host and, for `--watch`, starts watching the
+    /// source.
+    async fn start(&mut self, src: &Location, dst: &Location, opts: &Options, report: &Reporter) -> anyhow::Result<()> {
+        let key = run_key(src, dst);
+        for e in [&self.s, &self.d] {
+            if matches!(**e, Endpoint::Remote(_)) {
+                e.call(Request::Claim { key: key.clone() }).await?;
+            }
+        }
         if opts.watch {
             // Watching starts before the first copy, so a change made
             // during it is not missed.
-            let watched = link
+            let c = self
                 .s
                 .get::<Changes>(Request::Watch {
                     path: src.path().to_string(),
@@ -364,21 +391,14 @@ impl Link {
                         exclude: opts.exclude.clone(),
                     },
                 })
-                .await;
-            match watched {
-                Ok(c) => {
-                    link.seen = c.count;
-                    if let Some(message) = c.notice {
-                        report(Report::Warning { message });
-                    }
-                }
-                Err(e) => {
-                    link.close().await;
-                    return Err(e.context(format!("watching {src}")));
-                }
+                .await
+                .with_context(|| format!("watching {src}"))?;
+            self.seen = c.count;
+            if let Some(message) = c.notice {
+                report(Report::Warning { message });
             }
         }
-        Ok(link)
+        Ok(())
     }
 
     /// Whether a host has gone for good.
@@ -387,7 +407,7 @@ impl Link {
     }
 
     /// Ends the sessions on any host.
-    pub async fn close(self) {
+    pub async fn close(&self) {
         tokio::join!(self.s.close(), self.d.close());
     }
 
@@ -398,7 +418,7 @@ impl Link {
     /// means the link is no use any more.
     pub async fn changed(&mut self, report: &Reporter) -> anyhow::Result<()> {
         let (s, after) = (self.s.clone(), self.seen);
-        let asked = async move { s.get::<Changes>(Request::Changed { after }).await };
+        let asked = async move { s.get::<Changes>(Request::Changed { after, now: false }).await };
         tokio::pin!(asked);
         enum Woke {
             Changed(anyhow::Result<Changes>),
@@ -436,6 +456,19 @@ impl Link {
                     report(Report::Note {
                         message: "copying again in case anything changed while disconnected".into(),
                     });
+                    // The copy about to start covers whatever the host has
+                    // counted so far.
+                    let now = self
+                        .s
+                        .get::<Changes>(Request::Changed {
+                            after: self.seen,
+                            now: true,
+                        })
+                        .await?;
+                    self.seen = now.count;
+                    if let Some(message) = now.notice {
+                        report(Report::Warning { message });
+                    }
                     return Ok(());
                 }
                 Woke::Lost(e) => return Err(e),
@@ -452,7 +485,6 @@ async fn open(
     opts: &Options,
     events: &mpsc::UnboundedSender<(Side, Event)>,
     report: &Reporter,
-    key: &str,
 ) -> anyhow::Result<Endpoint> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let forward = events.clone();
@@ -475,9 +507,7 @@ async fn open(
             let session: String = (0..16)
                 .map(|_| char::from_digit(rand::random_range(0..16), 16).unwrap_or('0'))
                 .collect();
-            let remote = Endpoint::Remote(ssh.connect(tx, note, Some(session)).await?);
-            remote.call(Request::Claim { key: key.to_string() }).await?;
-            Ok(remote)
+            Ok(Endpoint::Remote(ssh.connect(tx, note, Some(session)).await?))
         }
     }
 }
@@ -645,6 +675,11 @@ async fn once(
 ) -> anyhow::Result<Outcome> {
     // Left over from the last copy.
     while link.events.try_recv().is_ok() {}
+    // A reconnection from here on is ridden through by this copy or
+    // followed by another.
+    if let Some(r) = link.reconnects.as_mut() {
+        r.borrow_and_update();
+    }
     let live = Arc::new(Liveness::new());
     let pump = pump(
         &mut link.events,
@@ -663,14 +698,18 @@ async fn once(
         report,
         live: &live,
     };
+    let mut pumping = true;
     let result = tokio::select! {
         r = copy.run(tunnel) => r,
-        () = &mut pump => Err(anyhow::anyhow!("the connections to both ends closed")),
+        () = &mut pump => {
+            pumping = false;
+            Err(anyhow::anyhow!("the connections to both ends closed"))
+        }
     };
     // Events still on their way are passed on while the ends stop.
     tokio::select! {
         _ = async { tokio::join!(link.s.stop(), link.d.stop()) } => {}
-        () = &mut pump => {}
+        () = &mut pump, if pumping => {}
     }
     result
 }

@@ -187,11 +187,11 @@ impl Worker {
                 reply(tokio::task::spawn_blocking(move || list(&path)).await??)
             }
             Request::Watch { path, filter } => self.watch(&path, &filter).await,
-            Request::Changed { after } => {
+            Request::Changed { after, now } => {
                 let seen = self.watching.lock().unwrap().as_ref().map(|w| w.seen.clone());
                 let mut seen = seen.context("nothing is being watched")?;
                 let now = seen
-                    .wait_for(|s| s.count > after || s.stopped.is_some())
+                    .wait_for(|s| now || s.count > after || s.stopped.is_some())
                     .await
                     .map_err(|_| anyhow::anyhow!("watching for changes stopped"))?
                     .clone();

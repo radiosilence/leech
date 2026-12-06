@@ -200,10 +200,13 @@ pub enum Request {
         filter: FilterSpec,
     },
     /// Answered with [`Changes`] once the watched source has settled after
-    /// more changes than `after` counts. Asking does not consume a change,
-    /// so a request abandoned by this end costs nothing.
+    /// more changes than `after` counts, or at once with `now`. Asking
+    /// does not consume a change, so a request abandoned by this end costs
+    /// nothing.
     Changed {
         after: u64,
+        #[serde(default)]
+        now: bool,
     },
 }
 

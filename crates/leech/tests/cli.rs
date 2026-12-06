@@ -430,13 +430,22 @@ fn a_watch_copies_again_after_reconnecting() {
     fs::write(src.join("a.txt"), "one").unwrap();
     let w = Watching::start(leech(home).args(["--json", "--watch"]).arg("roam:src/").arg(&dst), home);
     eventually("the first copy", || w.copies() == 1);
-    drop_control(w.pid());
-    // Changes made while disconnected cannot be known here, so the
-    // reconnection alone calls for a copy.
-    eventually("a copy after reconnecting", || w.copies() == 2);
-    assert!(w.said().contains("reconnected to roam"), "{}", w.said());
-    fs::write(src.join("b.txt"), "two").unwrap();
-    eventually("a change after reconnecting", || dst.join("b.txt").exists());
+    // Again and again: calls given up on are not sent again after each
+    // reconnection, and none is left waiting for good.
+    for round in 0..3 {
+        let before = w.copies();
+        drop_control(w.pid());
+        // Changes made while disconnected cannot be known here, so the
+        // reconnection alone calls for a copy, and only one.
+        eventually("a copy after reconnecting", || w.copies() == before + 1);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(w.copies(), before + 1, "{}", w.said());
+        let name = format!("b{round}.txt");
+        fs::write(src.join(&name), "two").unwrap();
+        eventually("a change after reconnecting", || dst.join(&name).exists());
+        eventually("its copy to finish", || w.copies() == before + 2);
+    }
+    assert_eq!(w.said().matches("reconnected to roam").count(), 3, "{}", w.said());
 }
 
 #[test]
