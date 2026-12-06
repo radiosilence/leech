@@ -1,0 +1,1 @@
+- **The README names the completion file `_mza`.** It still said `_leech`, which zsh would not load for the renamed command.
