@@ -1,0 +1,1 @@
+- **The hashing time left counts only bytes read.** Pieces found in the hash cache arrive almost at once and made the estimate far too short.
