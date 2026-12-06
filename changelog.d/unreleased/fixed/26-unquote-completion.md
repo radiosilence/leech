@@ -1,0 +1,1 @@
+- **Completion continues past a name with spaces.** zsh and bash hand a completer the word as typed, so after completing `Person of Interest/` the next Tab asked for `Person\ of\ Interest/` literally and found nothing. The word's quoting is now removed first, including a quote still open.
