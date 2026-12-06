@@ -1259,3 +1259,142 @@ fn a_host_gets_the_release_binary_or_none_kept() {
         .exists()
     );
 }
+
+/// The JSON lines of a run's stdout.
+fn json_lines(o: &Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The events of one side, by type.
+fn events<'a>(lines: &'a [serde_json::Value], side: &str, kind: &str) -> Vec<&'a serde_json::Value> {
+    lines
+        .iter()
+        .filter(|v| v["type"] == "event" && v["side"] == side && v["event"]["type"] == kind)
+        .map(|v| &v["event"])
+        .collect()
+}
+
+#[test]
+fn a_copy_in_batches_reports_the_whole_copy_and_deletes_once() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("remote-home");
+    fs::create_dir(&home).unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for i in 0..8 {
+        fs::write(src.join(format!("f{i}.bin")), bytes(200_000, i)).unwrap();
+    }
+    let dst = home.join("got");
+    fs::create_dir(&dst).unwrap();
+    fs::write(dst.join("stale"), "x").unwrap();
+
+    let o = run(leech(&home)
+        .env("LEECH_BATCH_BYTES", "200000,400000")
+        .args(["--json", "--delete"])
+        .arg(format!("{}/", src.display()))
+        .arg("box:got"));
+    same(&src, &dst);
+    let lines = json_lines(&o);
+
+    // 200 kB, then 400 kB batches; the last 200 kB is half a batch and
+    // goes on its own.
+    let batches: Vec<_> = lines.iter().filter(|v| v["type"] == "batch").collect();
+    let files: Vec<u64> = batches.iter().map(|b| b["files"].as_u64().unwrap()).collect();
+    assert_eq!(files, [1, 2, 2, 2, 1], "{batches:?}");
+    assert!(batches.iter().all(|b| b["batches"] == 5));
+
+    // Progress counts the whole copy, never going back.
+    let progress = events(&lines, "dst", "progress");
+    assert!(!progress.is_empty());
+    let mut last = 0;
+    for p in &progress {
+        assert_eq!(p["total"], 1_600_000, "{p}");
+        assert_eq!(p["files_total"], 8, "{p}");
+        let v = p["verified"].as_u64().unwrap();
+        assert!(v >= last, "{v} after {last}");
+        last = v;
+    }
+    assert_eq!(last, 1_600_000);
+    let hashing = events(&lines, "src", "hashing");
+    assert!(hashing.iter().all(|h| h["total"] == 1_600_000), "{hashing:?}");
+    assert_eq!(hashing.last().unwrap()["done"], 1_600_000);
+
+    let done = lines.iter().find(|v| v["type"] == "done").unwrap();
+    assert_eq!(done["files"], 8);
+    assert_eq!(done["deleted"], 1);
+    assert_eq!(done["attempts"], 1);
+}
+
+#[test]
+fn data_moves_before_the_whole_source_is_hashed() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    fs::create_dir(&src).unwrap();
+    for i in 0..3 {
+        fs::write(src.join(format!("f{i}.bin")), bytes(200_000, i)).unwrap();
+    }
+    // Each batch takes at least a second and a half to hash.
+    let o = run(leech(t.path())
+        .env("LEECH_BATCH_BYTES", "200000,200000")
+        .env("LEECH_TEST_BUILD_DELAY_MS", "1500")
+        .arg("--json")
+        .arg(format!("{}/", src.display()))
+        .arg(&dst));
+    same(&src, &dst);
+    let lines = json_lines(&o);
+    let at = |pred: &dyn Fn(&serde_json::Value) -> bool| lines.iter().position(pred).unwrap();
+    let first_file = at(&|v| v["type"] == "event" && v["side"] == "dst" && v["event"]["type"] == "file_done");
+    let all_hashed = at(&|v| v["type"] == "event" && v["event"]["type"] == "hashing" && v["event"]["done"] == 600_000);
+    assert!(
+        first_file < all_hashed,
+        "a file arrived only after everything was hashed"
+    );
+}
+
+#[test]
+fn a_copy_in_batches_resumes_at_the_batch_it_lost() {
+    let t = short_home();
+    let home = t.path();
+    let src = home.join("src");
+    fs::create_dir(&src).unwrap();
+    for i in 0..6 {
+        fs::write(src.join(format!("f{i}.bin")), bytes(4_000_000, 40 + i)).unwrap();
+    }
+    let child = leech(home)
+        .env("LEECH_BATCH_BYTES", "4000000,8000000")
+        .args(["--json", "--limit", "8M"])
+        .arg(format!("{}/", src.display()))
+        .arg("reboot:got")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let got = home.join("got");
+    // The first batch is in and the second under way.
+    eventually("the second batch to start", || {
+        got.join("f0.bin").exists() && got.join(".f1.bin.leech.part").exists()
+    });
+    let bin = home.join(".cache/leech/bin");
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-f", &format!("{}/leech-.* serve", bin.display())])
+        .status();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    same(&src, &got);
+    let lines = json_lines(&o);
+    let planned: Vec<u64> = lines
+        .iter()
+        .filter(|v| v["type"] == "planned")
+        .map(|v| v["files"].as_u64().unwrap())
+        .collect();
+    // The second attempt found the first batch done and sent the rest.
+    assert!(planned.len() >= 2, "{planned:?}");
+    assert_eq!(planned[0], 6);
+    assert!(planned[1] < 6, "{planned:?}");
+    let done = lines.iter().find(|v| v["type"] == "done").unwrap();
+    assert_eq!(done["files"], 6, "{done}");
+    assert!(done["attempts"].as_u64().unwrap() >= 2, "{done}");
+}

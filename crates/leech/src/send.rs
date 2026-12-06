@@ -50,13 +50,14 @@ impl Source for BackendSource<'_> {
 
 /// Hashes `files` below `backend`'s root into a torrent made with `opts`.
 /// Files that are gone, are no longer regular files, or cannot be read in
-/// full are left out and reported.
+/// full are left out and reported; when that leaves none, there is no
+/// torrent.
 pub fn build(
     backend: Arc<Local>,
     files: &[RelPath],
     opts: &Options,
     progress: &Progress,
-) -> io::Result<(Prepared, BuildReply)> {
+) -> io::Result<(Option<Prepared>, BuildReply)> {
     let cache = HashCache::open();
     let mut files = files.to_vec();
     let mut skipped = Vec::new();
@@ -92,6 +93,14 @@ pub fn build(
         }
         files.retain(|f| !gone.iter().any(|(g, _)| g == f));
         skipped.extend(gone);
+        if sources.is_empty() && !skipped.is_empty() {
+            let reply = BuildReply {
+                info: String::new(),
+                files: Vec::new(),
+                skipped,
+            };
+            return Ok((None, reply));
+        }
         if sources.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -139,7 +148,7 @@ pub fn build(
             files: entries,
             skipped: std::mem::take(&mut skipped),
         };
-        return Ok((Prepared { info, storage }, reply));
+        return Ok((Some(Prepared { info, storage }), reply));
     }
 }
 
@@ -160,7 +169,7 @@ pub async fn build_reporting(
     opts: Options,
     progress: Arc<Progress>,
     report: impl Fn(Event) + Send + Sync + 'static,
-) -> anyhow::Result<(Prepared, BuildReply)> {
+) -> anyhow::Result<(Option<Prepared>, BuildReply)> {
     use std::sync::atomic::Ordering::Relaxed;
     let report = {
         let progress = progress.clone();
@@ -170,6 +179,7 @@ pub async fn build_reporting(
                 done: hashed + cached,
                 total: progress.total.load(Relaxed),
                 cached,
+                batch: 0,
             });
         })
     };
@@ -264,7 +274,7 @@ pub async fn seed(
             };
             let event = match e {
                 TorrentEvent::StorageError { piece, error, .. } if reported.insert(piece) => {
-                    Event::Unreadable { piece, error }
+                    Event::Unreadable { piece, error, batch: 0 }
                 }
                 TorrentEvent::ConnectFailed { addr, error } => Event::ConnectFailed {
                     addr: addr.to_string(),

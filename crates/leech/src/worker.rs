@@ -57,9 +57,11 @@ struct Seen {
 #[derive(Default)]
 struct State {
     building: Option<Arc<Progress>>,
-    prepared: Option<Prepared>,
+    /// Torrents built, by batch: the one being sent and the one built
+    /// ahead of it.
+    prepared: Vec<(u32, Prepared)>,
     sending: Option<Sending>,
-    receiving: Option<Arc<Receiving>>,
+    receiving: Option<(u32, Arc<Receiving>)>,
     /// Set by `stop`, so a `receive` still checking files when it came does
     /// not start afterwards.
     stopped: bool,
@@ -127,19 +129,35 @@ impl Worker {
                 let root = expand(&root);
                 reply(tokio::task::spawn_blocking(move || manifest(root, &filter)).await?)
             }
-            Request::Build { root, files } => self.build(&root, files).await,
-            Request::Seed { net, tls, limit, peers } => {
+            Request::Build {
+                root,
+                files,
+                batch,
+                piece_length,
+            } => self.build(&root, files, batch, piece_length).await,
+            Request::Seed {
+                batch,
+                net,
+                tls,
+                limit,
+                peers,
+            } => {
                 let pinned = self.pinned(tls.as_deref())?;
                 let mut st = self.state.lock().await;
-                let prepared = st.prepared.as_ref().context("nothing has been built to send")?;
+                let (_, prepared) = st
+                    .prepared
+                    .iter()
+                    .find(|(b, _)| *b == batch)
+                    .context("nothing has been built to send")?;
                 let (sending, started) =
-                    send::seed(prepared, &net, pinned.as_ref(), limit, peers, self.events.clone()).await?;
+                    send::seed(prepared, &net, pinned.as_ref(), limit, peers, self.stamped(batch)).await?;
                 if let Some(old) = st.sending.replace(sending) {
                     old.stop();
                 }
                 reply(started)
             }
             Request::Receive {
+                batch,
                 root,
                 info,
                 files,
@@ -150,24 +168,26 @@ impl Worker {
                 let pinned = self.pinned(tls.as_deref())?;
                 self.state.lock().await.stopped = false;
                 let (receiving, started) =
-                    recv::receive(&root, &info, files, &net, pinned.as_ref(), limit, self.events.clone()).await?;
+                    recv::receive(&root, &info, files, &net, pinned.as_ref(), limit, self.stamped(batch)).await?;
                 let mut st = self.state.lock().await;
                 if st.stopped {
                     receiving.stop();
                     anyhow::bail!("stopped");
                 }
-                if let Some(old) = st.receiving.replace(Arc::new(receiving)) {
+                if let Some((_, old)) = st.receiving.replace((batch, Arc::new(receiving))) {
                     old.stop();
                 }
                 reply(started)
             }
             Request::Wait => {
-                let r = self.state.lock().await.receiving.clone();
+                let r = self.state.lock().await.receiving.as_ref().map(|(_, r)| r.clone());
                 let r = r.context("nothing is being received")?;
                 reply(r.wait().await.map_err(anyhow::Error::msg)?)
             }
-            Request::GiveUp { pieces, reason } => {
-                if let Some(r) = &self.state.lock().await.receiving {
+            Request::GiveUp { batch, pieces, reason } => {
+                if let Some((b, r)) = &self.state.lock().await.receiving
+                    && *b == batch
+                {
                     r.give_up(pieces, reason);
                 }
                 reply(())
@@ -216,9 +236,32 @@ impl Worker {
         if let Some(s) = st.sending.take() {
             s.stop();
         }
-        if let Some(r) = st.receiving.take() {
+        if let Some((_, r)) = st.receiving.take() {
             r.stop();
         }
+    }
+
+    /// Where the events of work on `batch` go: on to the other end, marked
+    /// with the batch.
+    fn stamped(&self, batch: u32) -> mpsc::UnboundedSender<Event> {
+        if batch == 0 {
+            return self.events.clone();
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = self.events.clone();
+        tokio::spawn(async move {
+            while let Some(mut e) = rx.recv().await {
+                match &mut e {
+                    Event::Hashing { batch: b, .. } | Event::Unreadable { batch: b, .. } => *b = batch,
+                    Event::Progress(s) => s.batch = batch,
+                    _ => {}
+                }
+                if out.send(e).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
     }
 
     async fn watch(&self, path: &str, filter: &FilterSpec) -> anyhow::Result<Value> {
@@ -251,19 +294,41 @@ impl Worker {
         reply(Changes { count: 0, notice })
     }
 
-    async fn build(&self, root: &str, files: Vec<RelPath>) -> anyhow::Result<Value> {
+    /// Builds the torrent of `batch`. It may run while the batch before it
+    /// is sent or received: neither holds the state while it works.
+    async fn build(
+        &self,
+        root: &str,
+        files: Vec<RelPath>,
+        batch: u32,
+        piece_length: Option<u64>,
+    ) -> anyhow::Result<Value> {
         let backend = Arc::new(Local::new(expand(root)));
         let progress = Arc::new(Progress::default());
         self.state.lock().await.building = Some(progress.clone());
-        let events = self.events.clone();
-        let result = send::build_reporting(backend, files, send::private_options(), progress, move |e| {
+        let events = self.stamped(batch);
+        let mut opts = send::private_options();
+        opts.piece_length = piece_length;
+        if let Some(ms) = std::env::var("LEECH_TEST_BUILD_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        let result = send::build_reporting(backend, files, opts, progress, move |e| {
             let _ = events.send(e);
         })
         .await;
         let mut st = self.state.lock().await;
         st.building = None;
         let (prepared, built) = result?;
-        st.prepared = Some(prepared);
+        st.prepared.retain(|(b, _)| *b != batch);
+        if let Some(p) = prepared {
+            st.prepared.push((batch, p));
+        }
+        // The batch being sent and the one built ahead of it, at most.
+        let keep = st.prepared.len().saturating_sub(2);
+        st.prepared.drain(..keep);
         reply(built)
     }
 }
