@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0
+
+### Added
+
+- **`--watch` takes a source on a host.** The host session watches the source and this end copies after each settled change, as a local watch does. Every watch keeps its connections to a host open between copies rather than starting SSH and a host session for each, copies again at once after a dropped connection is made again, and ends the host session when interrupted. A tree the platform's watcher cannot cover, such as one past Linux's inotify watch limit, is rescanned every 10 seconds instead, with a warning. The protocol is now `leech/5`; hosts get the matching binary on the next run.
+
+### Fixed
+
+- **`--pick` ends when its terminal goes away.** A checklist whose terminal hung up, such as a closed window or a dropped ssh session, kept a core busy and ignored SIGTERM, because the terminal library retries a failing read for ever. The checklist now notices the hangup and cancels the copy.
+
 ## 0.0.9
 
 ### Changed
