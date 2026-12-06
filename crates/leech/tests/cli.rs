@@ -298,7 +298,7 @@ impl Drop for Background {
 }
 
 /// Waits up to ten seconds for `ok` to hold.
-fn eventually(what: &str, ok: impl Fn() -> bool) {
+fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
     for _ in 0..100 {
         if ok() {
             return;
@@ -478,12 +478,12 @@ fn a_watch_that_can_never_copy_ends() {
     let home = t.path();
     for src in [home.join("missing/").display().to_string(), "box:missing/".to_string()] {
         let mut w = Watching::start(leech(home).arg("--watch").arg(&src).arg(home.join("dst")), home);
-        let status = std::cell::RefCell::new(None);
+        let mut status = None;
         eventually("the watch to end", || {
-            *status.borrow_mut() = w.child.0.try_wait().unwrap();
-            status.borrow().is_some()
+            status = w.child.0.try_wait().unwrap();
+            status.is_some()
         });
-        let status = status.into_inner().unwrap();
+        let status = status.unwrap();
         assert!(!status.success(), "{src}: {}", w.said());
         assert!(!w.said().contains("trying again"), "{src}: {}", w.said());
     }
