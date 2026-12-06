@@ -476,7 +476,11 @@ fn a_reconnection_a_copy_rides_through_calls_for_no_other() {
 fn a_watch_that_can_never_copy_ends() {
     let t = tempfile::tempdir().unwrap();
     let home = t.path();
-    for src in [home.join("missing/").display().to_string(), "box:missing/".to_string()] {
+    for src in [
+        home.join("missing/").display().to_string(),
+        "box:missing/".to_string(),
+        "nowhere:src/".to_string(),
+    ] {
         let mut w = Watching::start(leech(home).arg("--watch").arg(&src).arg(home.join("dst")), home);
         let mut status = None;
         eventually("the watch to end", || {

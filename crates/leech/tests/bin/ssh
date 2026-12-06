@@ -38,6 +38,11 @@ if os.environ.get("FAKE_SSH_FAIL") or (down and os.path.exists(down)):
     sys.stderr.write("ssh: connect to host fake port 22: Connection refused\n")
     sys.exit(255)
 
+# A host that does not exist, for good.
+if rest and rest[0].rsplit("@", 1)[-1] == "nowhere":
+    sys.stderr.write("ssh: Could not resolve hostname nowhere: nodename nor servname provided, or not known\n")
+    sys.exit(255)
+
 if "-G" in opts:
     print("hostname 127.0.0.1")
     print("port 22")

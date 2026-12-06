@@ -725,8 +725,12 @@ impl Endpoint {
         match self {
             Endpoint::Local(w) => w.stop().await,
             Endpoint::Remote(r) => {
+                // Owed until answered, however this ends.
+                r.stop_owed.store(true, Ordering::Relaxed);
                 let stopped = tokio::time::timeout(Duration::from_secs(5), r.call(Request::Stop)).await;
-                r.stop_owed.store(!matches!(stopped, Ok(Ok(_))), Ordering::Relaxed);
+                if matches!(stopped, Ok(Ok(_))) {
+                    r.stop_owed.store(false, Ordering::Relaxed);
+                }
             }
         }
     }

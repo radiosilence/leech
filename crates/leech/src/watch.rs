@@ -136,6 +136,10 @@ impl Watcher {
             Msg::Rescan => true,
             // A rescan that cannot read part of the tree says so each time.
             Msg::Failed(_) if self.polling => false,
+            // About one path (a directory gone before it could be watched,
+            // say): the watcher still covers the rest, but that path may
+            // have changed.
+            Msg::Failed(e) if !coverage_lost(&e) => true,
             Msg::Failed(e) => {
                 let (root, mode, tx) = (self.root.clone(), self.mode, self.tx.clone());
                 let w = tokio::task::spawn_blocking(move || poller(&root, mode, &tx, POLL)).await??;
@@ -207,6 +211,16 @@ fn poller(
     w.watch(root, mode)
         .with_context(|| format!("{}: cannot watch", root.display()))?;
     Ok(w)
+}
+
+/// Whether `e` means the native watcher no longer covers the tree, rather
+/// than that one path could not be watched.
+fn coverage_lost(e: &notify::Error) -> bool {
+    match &e.kind {
+        notify::ErrorKind::MaxFilesWatch | notify::ErrorKind::Generic(_) => true,
+        notify::ErrorKind::Io(io) => io.kind() != std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 fn why(e: &notify::Error) -> String {
@@ -314,6 +328,23 @@ mod tests {
             .await
             .expect("no change seen")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_path_that_cannot_be_watched_is_a_change_not_a_fallback() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = Watcher::with(t.path(), filter(&[]), None).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(800), w.changed()).await;
+        w.tx.send(Msg::Failed(
+            notify::Error::new(notify::ErrorKind::PathNotFound).add_path(t.path().join("gone")),
+        ))
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), w.changed())
+            .await
+            .expect("the failure was not a change")
+            .unwrap();
+        assert!(!w.polling);
+        assert!(w.notice().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -542,9 +542,10 @@ async fn copy(a: CopyArgs) -> ExitCode {
 /// `--watch`: copies, then again after each change to the source, until
 /// interrupted. The source's end watches it, and the connections to a host
 /// stay open between copies. A copy that fails is reported and watching
-/// carries on; one that leaves no connection to watch over is tried again
-/// after a while. Only a signal, a cancelled pick or another run taking
-/// over ends it.
+/// carries on; one that leaves no connection because the host could not be
+/// reached is tried again after a while. A signal, a cancelled pick,
+/// another run taking over, or an error that can never recover (a missing
+/// source, two hosts, a host that refuses this end for good) ends it.
 async fn watching(
     src: &Location,
     dst: &Location,
@@ -570,12 +571,14 @@ async fn watching(
     let stop = tokio_util::sync::CancellationToken::new();
     let on_signal = {
         let stop = stop.clone();
+        // Listening from now on, so that no signal falls between two waits.
+        let mut signals = Signals::new();
         tokio::spawn(async move {
-            stop_requested().await;
+            signals.recv().await;
             stop.cancel();
             // A second signal while the host is told to stop does not
             // wait for it.
-            stop_requested().await;
+            signals.recv().await;
             eprintln!("leech: interrupted");
             std::process::exit(i32::from(INTERRUPTED));
         })
@@ -600,7 +603,7 @@ async fn watching(
         // reaching the host; a copy that can never work ends the watch.
         let fatal = result
             .as_ref()
-            .is_err_and(|e| pick::cancelled(e) || remote::taken(e) || (link.is_none() && !sync::passing(e)));
+            .is_err_and(|e| pick::cancelled(e) || remote::taken(e) || (link.is_none() && !sync::retryable(e)));
         let code = finish(result, style, &shown, verbs);
         if fatal || stop.is_cancelled() {
             break code;
@@ -690,20 +693,47 @@ async fn public_command(
 /// leech stopped by a service manager or a closed terminal ends the way an
 /// interrupted one does, taking its ssh connections with it.
 async fn stop_requested() {
+    Signals::new().recv().await;
+}
+
+/// The signals that stop leech, listened for from the moment this is made
+/// for as many waits as it is used for.
+struct Signals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+    unix: Option<[tokio::signal::unix::Signal; 3]>,
+}
+
+impl Signals {
+    fn new() -> Signals {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let all = || -> std::io::Result<_> {
+                Ok([
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::hangup())?,
+                ])
+            };
+            Signals { unix: all().ok() }
+        }
+        #[cfg(not(unix))]
+        Signals {}
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        if let Some([int, term, hup]) = self.unix.as_mut() {
             tokio::select! {
-                r = tokio::signal::ctrl_c() => if r.is_err() { std::future::pending::<()>().await },
+                _ = int.recv() => {}
                 _ = term.recv() => {}
                 _ = hup.recv() => {}
             }
             return;
         }
-    }
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 

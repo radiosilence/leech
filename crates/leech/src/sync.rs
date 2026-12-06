@@ -226,25 +226,11 @@ pub struct Stalled {
     last_error: Option<String>,
 }
 
-fn retryable(e: &anyhow::Error) -> bool {
+/// Whether a failed copy is worth trying again: the connection to the host
+/// was lost or never made (an unreachable host, a timeout), or nothing
+/// moved for too long, rather than the copy being impossible.
+pub fn retryable(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Lost>() || c.is::<Stalled>())
-}
-
-/// The ends of a watched copy could not be opened: a host down or
-/// unreachable for now, as opposed to a copy that can never work.
-#[derive(Debug)]
-pub struct Connecting;
-
-impl std::fmt::Display for Connecting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("connecting")
-    }
-}
-
-/// Whether a failed copy is worth trying again later: the connection was
-/// lost or never made, rather than the copy being impossible.
-pub fn passing(e: &anyhow::Error) -> bool {
-    retryable(e) || e.downcast_ref::<Connecting>().is_some()
 }
 
 /// What an attempt got done before it failed, counted from its events.
@@ -298,12 +284,7 @@ pub async fn cycle(
                 // Kept where the caller can close it as soon as it exists,
                 // so a run stopped while it is starting still ends the host
                 // session.
-                let connected = Link::connect(src, dst, opts, report).await;
-                *link = Some(match connected {
-                    Ok(l) => l,
-                    Err(e) if opts.watch => return Err(e.context(Connecting)),
-                    Err(e) => return Err(e),
-                });
+                *link = Some(Link::connect(src, dst, opts, report).await?);
                 if let Some(l) = link.as_mut()
                     && let Err(e) = l.start(report).await
                 {
@@ -787,9 +768,13 @@ async fn once(
         r.borrow_and_update();
     }
     // Events still on their way are passed on while the ends stop.
-    tokio::select! {
-        _ = async { tokio::join!(link.s.stop(), link.d.stop()) } => {}
-        () = &mut pump, if pumping => {}
+    let stops = async { tokio::join!(link.s.stop(), link.d.stop()) };
+    tokio::pin!(stops);
+    loop {
+        tokio::select! {
+            _ = &mut stops => break,
+            () = &mut pump, if pumping => pumping = false,
+        }
     }
     result
 }
