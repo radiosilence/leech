@@ -2,7 +2,7 @@
 //! when stderr is not one, or one JSON object per line on stdout for
 //! programs.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,13 +97,57 @@ impl Ui {
     }
 }
 
+/// How fast a count is growing, over the last few seconds, for the rate
+/// and time left of a phase that reports only how far it has got.
+#[derive(Debug, Default)]
+struct Pace {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Pace {
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    fn update(&mut self, now: Instant, done: u64) {
+        // A count that goes back is a new run of the phase.
+        if self.samples.back().is_some_and(|&(_, d)| done < d) {
+            self.samples.clear();
+        }
+        self.samples.push_back((now, done));
+        while self.samples.len() > 2 && self.samples.front().is_some_and(|&(t, _)| now - t > Self::WINDOW) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Bytes a second, once a second or more has been seen.
+    fn rate(&self) -> Option<u64> {
+        let (&(t0, d0), &(t1, d1)) = (self.samples.front()?, self.samples.back()?);
+        let secs = (t1 - t0).as_secs_f64();
+        (secs >= 1.0).then(|| ((d1 - d0) as f64 / secs) as u64)
+    }
+
+    /// `  88 MB/s  eta 28s`, or nothing until a rate is known.
+    fn describe(&self, done: u64, total: u64) -> String {
+        match self.rate() {
+            Some(0) => format!("  {}  eta --", units::rate(0)),
+            Some(rate) => format!(
+                "  {}  eta {}",
+                units::rate(rate),
+                units::duration(total.saturating_sub(done) / rate)
+            ),
+            None => String::new(),
+        }
+    }
+}
+
 struct View {
     style: Style,
     closing: Arc<AtomicBool>,
     verbose: bool,
     phase: Option<Phase>,
     hashing: (u64, u64, u64),
+    hash_pace: Pace,
     checking: (u64, u64),
+    check_pace: Pace,
     snap: Snapshot,
     last_file: String,
     waiting: Option<String>,
@@ -233,7 +277,9 @@ impl View {
             verbose,
             phase: None,
             hashing: (0, 0, 0),
+            hash_pace: Pace::default(),
             checking: (0, 0),
+            check_pace: Pace::default(),
             snap: Snapshot::default(),
             last_file: String::new(),
             waiting: None,
@@ -357,8 +403,14 @@ impl View {
             Report::Event { event, .. } => match event {
                 Event::Hashing {
                     done, total, cached, ..
-                } => self.hashing = (done, total, cached),
-                Event::Checking { done, total } => self.checking = (done, total),
+                } => {
+                    self.hashing = (done, total, cached);
+                    self.hash_pace.update(Instant::now(), done);
+                }
+                Event::Checking { done, total } => {
+                    self.checking = (done, total);
+                    self.check_pace.update(Instant::now(), done);
+                }
                 Event::Progress(s) => {
                     if s.connections > 0 {
                         self.waiting = None;
@@ -443,7 +495,12 @@ impl View {
                 vec![Status::new(
                     "checking",
                     Some((done, total)),
-                    format!("{} / {} already here", units::bytes(done), units::bytes(total)),
+                    format!(
+                        "{} / {} already here{}",
+                        units::bytes(done),
+                        units::bytes(total),
+                        self.check_pace.describe(done, total)
+                    ),
                 )]
             }
             Phase::Metadata => vec![Status::new(
@@ -527,6 +584,7 @@ impl View {
         if cached > 0 {
             rest.push_str(&format!("  {} cached", units::bytes(cached)));
         }
+        rest.push_str(&self.hash_pace.describe(done, total));
         Status::new("hashing", Some((done, total)), rest)
     }
 
@@ -727,5 +785,24 @@ mod tests {
         assert!(12 + conn.width() <= 79, "{conn}");
         // The totals leave the connection count to the rows below.
         assert!(!lines[0].rest.contains("conn"), "{}", lines[0].rest);
+    }
+
+    #[test]
+    fn a_pace_gives_the_rate_and_time_left_once_it_has_a_second() {
+        let start = Instant::now();
+        let mut p = Pace::default();
+        p.update(start, 0);
+        assert_eq!(p.describe(0, 1000), "");
+        p.update(start + Duration::from_secs(2), 200);
+        assert_eq!(p.rate(), Some(100));
+        assert!(p.describe(200, 1000).ends_with("eta 8s"));
+        // A new run starts the count again.
+        p.update(start + Duration::from_secs(3), 10);
+        assert_eq!(p.rate(), None);
+        // Only the last ten seconds count.
+        p.update(start + Duration::from_secs(4), 20);
+        p.update(start + Duration::from_secs(30), 2620);
+        p.update(start + Duration::from_secs(31), 2720);
+        assert_eq!(p.rate(), Some(100));
     }
 }

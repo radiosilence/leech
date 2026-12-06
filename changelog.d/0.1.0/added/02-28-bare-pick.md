@@ -1,0 +1,1 @@
+- **A bare `--pick` lists every file to choose from.** Without a pattern, the checklist offers the whole source (or torrent) with nothing ticked. It needs a terminal and goes after the paths, since a value straight after `--pick` is read as its pattern.

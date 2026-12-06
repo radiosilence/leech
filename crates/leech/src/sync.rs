@@ -1199,11 +1199,8 @@ impl Copy<'_> {
     ) -> anyhow::Result<(Vec<Entry>, Vec<Entry>)> {
         let chooser = self.opts.chooser.as_ref();
         if let Some((name, _)) = &roots.single {
-            let items = if pick.matches(name) {
-                vec![pick::Item {
-                    path: name.as_str().to_string(),
-                    size: roots.src_stat.size,
-                }]
+            let items = if pick.offers(name) {
+                vec![pick.item(name, roots.src_stat.size)]
             } else {
                 Vec::new()
             };
@@ -1211,9 +1208,7 @@ impl Copy<'_> {
             return Ok((src, dst));
         }
         let chosen = pick.choose(pick::candidates(pick, &src), chooser).await?;
-        Ok(pick::narrow(src, dst, &chosen, |p| {
-            pick.matches(p) && !pick.unticked(p.as_str())
-        }))
+        Ok(pick::narrow(src, dst, &chosen, |p| pick.taken(p)))
     }
 
     fn remote_ssh(&self) -> Option<Ssh> {
