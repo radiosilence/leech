@@ -711,6 +711,13 @@ async fn once(
             Err(anyhow::anyhow!("the connections to both ends closed"))
         }
     };
+    // A reconnection this copy rode through to the end calls for no other:
+    // the host's watcher kept counting changes meanwhile.
+    if result.is_ok()
+        && let Some(r) = link.reconnects.as_mut()
+    {
+        r.borrow_and_update();
+    }
     // Events still on their way are passed on while the ends stop.
     tokio::select! {
         _ = async { tokio::join!(link.s.stop(), link.d.stop()) } => {}

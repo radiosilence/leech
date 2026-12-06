@@ -449,6 +449,30 @@ fn a_watch_copies_again_after_reconnecting() {
 }
 
 #[test]
+fn a_reconnection_a_copy_rides_through_calls_for_no_other() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let (src, dst) = (home.join("src"), home.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("big.bin"), bytes(24_000_000, 23)).unwrap();
+    let w = Watching::start(
+        leech(home)
+            .args(["--json", "--watch", "--limit", "8M"])
+            .arg("ride:src/")
+            .arg(&dst),
+        home,
+    );
+    eventually("the transfer to start", || dst.join(".big.bin.leech.part").exists());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop_control(w.pid());
+    eventually("the first copy", || w.copies() == 1);
+    assert!(w.said().contains("reconnected to ride"), "{}", w.said());
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(w.copies(), 1, "{}", w.said());
+    assert!(!w.said().contains("copying again"), "{}", w.said());
+}
+
+#[test]
 fn a_watch_outlasts_a_host_that_is_away() {
     let t = tempfile::tempdir().unwrap();
     let home = t.path();
