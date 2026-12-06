@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.0
+
+### Added
+
+- **`--watch` takes a source on a host.** The host session watches the source and this end copies after each settled change, as a local watch does. Every watch keeps its connections to a host open between copies rather than starting SSH and a host session for each, copies again at once after a dropped connection is made again, and ends the host session when interrupted. A tree the platform's watcher cannot cover, such as one past Linux's inotify watch limit, is rescanned every 10 seconds instead, with a warning. The protocol is now `leech/5`; hosts get the matching binary on the next run.
+- **A bare `--pick` lists every file to choose from.** Without a pattern, the checklist offers the whole source (or torrent) with nothing ticked. It needs a terminal and goes after the paths, since a value straight after `--pick` is read as its pattern.
+- **Hashing and checking show a rate and time left.** Long runs of either no longer give only bytes done; the estimate uses the last ten seconds.
+
+### Fixed
+
+- **`--pick` ends when its terminal goes away.** A checklist whose terminal hung up, such as a closed window or a dropped ssh session, kept a core busy and ignored SIGTERM, because the terminal library retries a failing read for ever. The checklist now notices the hangup and cancels the copy.
+- **Completion continues past a name with spaces.** zsh and bash hand a completer the word as typed, so after completing `Person of Interest/` the next Tab asked for `Person\ of\ Interest/` literally and found nothing. The word's quoting is now removed first, including a quote still open.
+
 ## 0.0.9
 
 ### Changed
