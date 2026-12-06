@@ -245,6 +245,8 @@ fn a_checklist_ends_when_its_terminal_hangs_up() {
         assert!(n > 0, "the terminal closed before the checklist showed");
         shown.extend_from_slice(&buf[..n]);
     }
+    // Hang up while the checklist waits for a key, not while it starts.
+    std::thread::sleep(Duration::from_millis(500));
     drop(main);
 
     let start = Instant::now();
