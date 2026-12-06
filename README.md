@@ -34,7 +34,7 @@ source <(mza completions bash)    # ~/.bashrc
 mza completions fish | source     # ~/.config/fish/config.fish
 ```
 
-The code printed is a small stub that asks `mza`, found on `PATH`, for candidates at each press of tab, so it never goes out of date. It can also be saved as a completion file instead of run at every start: `mza completions zsh > ~/.config/zsh/completions/_leech`, in a directory on `fpath`, completes from the first tab. `COMPLETE=zsh mza` prints the same stub. Completing a path on a host makes an SSH connection each time; with `ControlMaster` set up in `~/.ssh/config` that is quick.
+The code printed is a small stub that asks `mza`, found on `PATH`, for candidates at each press of tab, so it never goes out of date. It can also be saved as a completion file instead of run at every start: `mza completions zsh > ~/.config/zsh/completions/_mza`, in a directory on `fpath`, completes from the first tab. `COMPLETE=zsh mza` prints the same stub. Completing a path on a host makes an SSH connection each time; with `ControlMaster` set up in `~/.ssh/config` that is quick.
 
 ## Quickstart
 
