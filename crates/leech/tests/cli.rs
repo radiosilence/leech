@@ -209,10 +209,26 @@ fn a_checklist_ends_when_its_terminal_hangs_up() {
             )
         };
         assert_eq!(r, 0, "openpty: {}", std::io::Error::last_os_error());
+        // leech must not inherit the main side, or it holds its own
+        // terminal open and no hangup comes.
+        // SAFETY: m is the descriptor openpty just returned.
+        assert_eq!(unsafe { libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
         // SAFETY: openpty returned both as new descriptors owned here.
         unsafe { (fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
     };
-    let mut child = leech(t.path())
+    let mut cmd = leech(t.path());
+    // SAFETY: setsid and ioctl are async-signal-safe. leech gets the
+    // terminal as its controlling terminal, as a shell in a window does.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .args(["--pick", "*.bin"])
         .arg(format!("{}/", src.display()))
         .arg(t.path().join("dst"))
